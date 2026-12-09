@@ -75,7 +75,6 @@ class ChannelScheduleScreen extends StatefulWidget {
   @override
   State<ChannelScheduleScreen> createState() => _ChannelScheduleScreenState();
 }
-
 class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
   late List<DateTime> _days;
   int _selectedDayIdx = 6;
@@ -94,7 +93,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
     'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
   ];
-    @override
+
+  @override
   void initState() {
     super.initState();
     final now = DateTime.now();
@@ -153,8 +153,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     }
     return utc.toLocal();
   }
-
-  Future<void> _initAndLoad() async {
+    Future<void> _initAndLoad() async {
     setState(() => _isLoading = true);
     final cleanName = _cleanChannelName(widget.channel.name);
 
@@ -223,7 +222,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     }
 
     await _loadProgramsForDay(_days[_selectedDayIdx]);
-  }
+    }
     Future<void> _loadProgramsForDay(DateTime day) async {
     setState(() {
       _isLoading = true;
@@ -317,9 +316,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
         _isLoading = false;
       });
     }
-  }
-
-  void _showChannelSettingsSheet() {
+    }
+    void _showChannelSettingsSheet() {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -352,7 +350,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       ),
     );
   }
-    void _showEpgShiftDialog() {
+
+  void _showEpgShiftDialog() {
     final ctrl = TextEditingController(text: '$_tzOffsetMinutes');
     showDialog(
       context: context,
@@ -399,8 +398,96 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
   }
 
   void _showArchiveParamsDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Архив канала'),
+        content: Text(
+          'Тип: ${widget.channel.catchupType.isNotEmpty ? widget.channel.catchupType : _archiveMode}\nГлубина: $_archiveDays сут.',
+          style: const TextStyle(fontSize: 15),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _showManualArchiveParamsDialog();
+            },
+            child: const Text('ВРУЧНУЮ'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('ЗАКРЫТЬ'),
+          ),
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _runArchiveAutoCheck();
+            },
+            child: const Text('АВТОПРОВЕРКА'),
+          ),
+        ],
+      ),
+    );
+  }
+    Future<void> _runArchiveAutoCheck() async {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Проверка архива на сервере...')),
+    );
+
+    final nowUtc = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    final testStart = nowUtc - 3600;
+    const offset = 3600;
+
+    final tpl = _customArchiveTemplate.isNotEmpty
+        ? _customArchiveTemplate
+        : '?offset=-\${offset}&utcstart=\${timestamp}';
+
+    final query = tpl
+        .replaceAll('\${offset}', '$offset')
+        .replaceAll('{offset}', '$offset')
+        .replaceAll('\${timestamp}', '$testStart')
+        .replaceAll('{timestamp}', '$testStart');
+
+    final sep = widget.channel.url.contains('?') ? '&' : '?';
+    final cleanQuery = query.startsWith('?') || query.startsWith('&') ? query.substring(1) : query;
+    final testUrl = '${widget.channel.url}$sep$cleanQuery';
+
+    try {
+      final res = await http.get(
+        Uri.parse(testUrl),
+        headers: {
+          'User-Agent': widget.channel.userAgent.isNotEmpty
+              ? widget.channel.userAgent
+              : 'Mozilla/5.0 (Linux; Android 13)',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      if (!mounted) return;
+      if (res.statusCode == 200 && (res.body.contains('.ts') || res.body.contains('.m3u8'))) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Архив работает! Поток найден (HTTP 200)'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ответ сервера: код ${res.statusCode}. Проверьте шаблон вручную.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка проверки: $e')),
+        );
+      }
+    }
+  }
+
+  void _showManualArchiveParamsDialog() {
     final modes = [
       'Из плейлиста',
+      'По шаблону (default)',
       'Дополнить URL (append)',
       'Timeshift (shift)',
       'Flussonic',
@@ -562,7 +649,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: widget.channel.logo.isNotEmpty
-                      ? Image.network(widget.channel.logo, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.tv, color: Colors.black))
+                      ? Image.network(widget.channel.logo, fit: BoxFit.contain, errorBuilder: (c, e, s) => const Icon(Icons.tv, color: Colors.black))
                       : const Icon(Icons.tv, color: Colors.black),
                 ),
                 const SizedBox(width: 14),
@@ -657,7 +744,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                 ? const Center(child: CircularProgressIndicator())
                 : ListView.separated(
                     itemCount: _programs.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    separatorBuilder: (c, i) => const Divider(height: 1),
                     itemBuilder: (ctx, i) {
                       final prog = _programs[i];
                       final isPast = prog.start.isBefore(now);
