@@ -1,91 +1,60 @@
-import 'dart:convert';
-import 'dart:io';
-import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
-import 'package:ffmpeg_kit_flutter_new/return_code.dart';
-import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
-import 'package:media_kit/media_kit.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'epg_screen.dart';
-import 'models.dart';
-import 'player_screen.dart';
+      await sink.flush();
+      await sink.close();
 
-void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  MediaKit.ensureInitialized();
-  runApp(const TeleAtlasApp());
-}
+      if (totalBytes < 10000) {
+        if (await tempTsFile.exists()) await tempTsFile.delete();
+        if (mounted) {
+          setState(() {
+            task.isDownloading = false;
+            task.status = 'Не удалось скачать архив за выбранное время';
+          });
+        }
+        return;
+      }
 
-class TeleAtlasApp extends StatefulWidget {
-  const TeleAtlasApp({super.key});
+      if (mounted) {
+        setState(() => task.status = 'Упаковка в MP4 для Галереи...');
+      }
 
-  @override
-  State<TeleAtlasApp> createState() => _TeleAtlasAppState();
-}
+      final session = await FFmpegKit.execute(
+        '-y -i "${tempTsFile.path}" -c copy -bsf:a aac_adtstoasc "${finalMp4File.path}"',
+      );
+      final rc = await session.getReturnCode();
 
-class _TeleAtlasAppState extends State<TeleAtlasApp> {
-  ThemeMode _themeMode = ThemeMode.dark;
+      if (ReturnCode.isSuccess(rc) && await finalMp4File.exists()) {
+        if (await tempTsFile.exists()) await tempTsFile.delete();
+      } else {
+        if (await tempTsFile.exists()) {
+          await tempTsFile.rename(finalMp4File.path);
+        }
+      }
 
-  @override
-  void initState() {
-    super.initState();
-    _loadTheme();
-  }
+      try {
+        await Process.run('am', [
+          'broadcast',
+          '-a',
+          'android.intent.action.MEDIA_SCANNER_SCAN_FILE',
+          '-d',
+          'file://${finalMp4File.path}'
+        ]);
+      } catch (_) {}
 
-  Future<void> _loadTheme() async {
-    final prefs = await SharedPreferences.getInstance();
-    final isDark = prefs.getBool('isDark') ?? true;
-    setState(() => _themeMode = isDark ? ThemeMode.dark : ThemeMode.light);
-  }
-
-  Future<void> _toggleTheme(bool isDark) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('isDark', isDark);
-    setState(() => _themeMode = isDark ? ThemeMode.dark : ThemeMode.light);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Телеатлас IPTV',
-      debugShowCheckedModeBanner: false,
-      themeMode: _themeMode,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF1B5E4B),
-        brightness: Brightness.light,
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF1B5E4B),
-        brightness: Brightness.dark,
-      ),
-      home: HomePagerScreen(
-        isDark: _themeMode == ThemeMode.dark,
-        onThemeChanged: _toggleTheme,
-      ),
-    );
-  }
-}
-
-class DownloadTask {
-  String title;
-  final String channelName;
-  final String intervalText;
-  String status;
-  bool isDownloading;
-  String? savedFilePath;
-
-  DownloadTask({
-    required this.title,
-    required this.channelName,
-    required this.intervalText,
-    this.status = 'Ожидание...',
-    this.isDownloading = true,
-    this.savedFilePath,
-  });
+      if (mounted) {
+        setState(() {
+          task.isDownloading = false;
+          task.savedFilePath = finalMp4File.path;
+          final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
+          task.status = '$mb МБ • Готово ($_saveFolder)';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          task.isDownloading = false;
+          task.status = 'Ошибка: $e';
+        });
+      }
+    }
 }
 class HomePagerScreen extends StatefulWidget {
   final bool isDark;
@@ -275,7 +244,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-    Future<List<Uri>> _resolveSegments(String m3u8Url, String ua, {int maxCount = 0}) async {
+    Future<List<Uri>> _resolveSegments(String m3u8Url, String ua) async {
     final headers = {
       'User-Agent': ua.isNotEmpty
           ? ua
@@ -300,10 +269,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
     if (segments.isEmpty && nestedPlaylist != null) {
-      return _resolveSegments(nestedPlaylist, ua, maxCount: maxCount);
-    }
-    if (maxCount > 0 && segments.length > maxCount) {
-      return segments.sublist(0, maxCount);
+      return _resolveSegments(nestedPlaylist, ua);
     }
     return segments;
   }
@@ -319,33 +285,13 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       channelName: ch.name,
       intervalText:
           '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')} ${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')} - ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}',
-      status: 'Поиск потока архива...',
+      status: 'Подготовка загрузки архива...',
     );
 
     setState(() => _downloads.insert(0, task));
 
     try {
-      final candidates = await _buildCandidateArchiveUrls(ch, start, end);
-      final targetSeconds = end.difference(start).inSeconds.clamp(60, 14400);
-      final expectedSegments = (targetSeconds / 5).ceil();
-
-      List<Uri> bestSegments = [];
-      for (final url in candidates) {
-        final segs = await _resolveSegments(url, ch.userAgent, maxCount: expectedSegments);
-        if (segs.length > bestSegments.length) {
-          bestSegments = segs;
-        }
-        if (bestSegments.length > 10) break;
-      }
-
-      if (bestSegments.length <= 5) {
-        setState(() {
-          task.isDownloading = false;
-          task.status = 'Архив не найден на сервере (доступен только прямой эфир)';
-        });
-        return;
-      }
-
+      final totalSeconds = end.difference(start).inSeconds.clamp(60, 14400);
       final dir = Directory(_saveFolder);
       if (!await dir.exists()) {
         await dir.create(recursive: true);
@@ -358,25 +304,69 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       final finalMp4File = File('${dir.path}/$baseName.mp4');
 
       final sink = tempTsFile.openWrite();
+      final downloadedSegmentNames = <String>{};
       int totalBytes = 0;
+      int collectedSeconds = 0;
 
-      for (int i = 0; i < bestSegments.length; i++) {
-        if (!task.isDownloading) break;
-        final segRes = await http.get(bestSegments[i]);
-        if (segRes.statusCode == 200) {
-          sink.add(segRes.bodyBytes);
-          totalBytes += segRes.bodyBytes.length;
-          if (mounted && i % 4 == 0) {
-            setState(() {
-              final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-              task.status = 'Загрузка: $mb МБ (${i + 1}/${bestSegments.length})';
-            });
+      DateTime cursor = start;
+      while (cursor.isBefore(end) && task.isDownloading) {
+        final stepEnd = cursor.add(const Duration(seconds: 60)).isBefore(end)
+            ? cursor.add(const Duration(seconds: 60))
+            : end;
+
+        final candidates = await _buildCandidateArchiveUrls(ch, cursor, stepEnd);
+        List<Uri> stepSegments = [];
+
+        for (final url in candidates) {
+          final segs = await _resolveSegments(url, ch.userAgent);
+          if (segs.isNotEmpty) {
+            stepSegments = segs;
+            break;
           }
         }
-      }
 
-      await sink.flush();
+        if (stepSegments.isEmpty) {
+          cursor = cursor.add(const Duration(seconds: 60));
+          continue;
+        }
+
+        for (final segUri in stepSegments) {
+          if (!task.isDownloading) break;
+          final segKey = segUri.pathSegments.isNotEmpty ? segUri.pathSegments.last : segUri.toString();
+          if (downloadedSegmentNames.contains(segKey)) continue;
+          downloadedSegmentNames.add(segKey);
+
+          final segRes = await http.get(segUri);
+          if (segRes.statusCode == 200) {
+            sink.add(segRes.bodyBytes);
+            totalBytes += segRes.bodyBytes.length;
+            collectedSeconds += 5;
+
+            if (mounted) {
+              setState(() {
+                final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
+                final pct = ((collectedSeconds / totalSeconds) * 100).clamp(0, 99).toInt();
+                task.status = 'Скачано: $mb МБ (~$pct%)';
+              });
+            }
+          }
+        }
+
+        cursor = cursor.add(const Duration(seconds: 50));
+      }
+            await sink.flush();
       await sink.close();
+
+      if (totalBytes < 10000) {
+        if (await tempTsFile.exists()) await tempTsFile.delete();
+        if (mounted) {
+          setState(() {
+            task.isDownloading = false;
+            task.status = 'Не удалось скачать архив за выбранное время';
+          });
+        }
+        return;
+      }
 
       if (mounted) {
         setState(() => task.status = 'Упаковка в MP4 для Галереи...');
@@ -410,7 +400,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           task.isDownloading = false;
           task.savedFilePath = finalMp4File.path;
           final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-          task.status = '$mb МБ • В Галерее ($_saveFolder)';
+          task.status = '$mb МБ • Готово ($_saveFolder)';
         });
       }
     } catch (e) {
@@ -422,7 +412,6 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-
     void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
@@ -564,8 +553,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-
-  void _showDownloadActions(DownloadTask item) {
+    void _showDownloadActions(DownloadTask item) {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -581,7 +569,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                   Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (_) => PlayerScreen(
+                      builder: (c) => PlayerScreen(
                         channel: Channel(name: item.title, url: item.savedFilePath!),
                         allChannels: const [],
                         onStartArchiveDownload: _startRealArchiveDownload,
@@ -672,7 +660,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
         ),
       ),
     );
-  }
+    }
     void _showPlaylistActions(PlaylistSource pl) {
     showModalBottomSheet(
       context: context,
