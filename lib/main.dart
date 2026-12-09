@@ -422,6 +422,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
+
     void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
@@ -778,8 +779,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-
-  Widget _buildChannelsListTab({required bool onlyFavorites}) {
+    Widget _buildChannelsListTab({required bool onlyFavorites}) {
     final filtered = _channels.where((c) {
       final matchesSearch = c.name.toLowerCase().contains(_searchQuery.toLowerCase());
       if (onlyFavorites) return matchesSearch && c.isFavorite;
@@ -816,7 +816,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
             )
           : ListView.separated(
               itemCount: filtered.length,
-              separatorBuilder: (_, __) => const Divider(height: 1),
+              separatorBuilder: (context, index) => const Divider(height: 1),
               itemBuilder: (ctx, i) {
                 final ch = filtered[i];
                 return ListTile(
@@ -829,7 +829,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                     ),
                     clipBehavior: Clip.antiAlias,
                     child: ch.logo.isNotEmpty
-                        ? Image.network(ch.logo, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.live_tv, color: Colors.black))
+                        ? Image.network(ch.logo, fit: BoxFit.contain, errorBuilder: (c, e, s) => const Icon(Icons.live_tv, color: Colors.black))
                         : const Icon(Icons.live_tv, color: Colors.black),
                   ),
                   title: Text(ch.name, style: const TextStyle(fontWeight: FontWeight.w500)),
@@ -851,14 +851,14 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                           Navigator.push(
                             context,
                             MaterialPageRoute(
-                              builder: (_) => ChannelScheduleScreen(
+                              builder: (context) => ChannelScheduleScreen(
                                 channel: ch,
                                 xmltvUrl: _xmltvUrl,
                                 onPlayLive: () {
                                   Navigator.push(
                                     context,
                                     MaterialPageRoute(
-                                      builder: (_) => PlayerScreen(
+                                      builder: (context) => PlayerScreen(
                                         channel: ch,
                                         allChannels: _channels,
                                         onStartArchiveDownload: _startRealArchiveDownload,
@@ -880,7 +880,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                     Navigator.push(
                       context,
                       MaterialPageRoute(
-                        builder: (_) => PlayerScreen(
+                        builder: (context) => PlayerScreen(
                           channel: ch,
                           allChannels: _channels,
                           onStartArchiveDownload: _startRealArchiveDownload,
@@ -915,103 +915,105 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                   title: Text(pl.title),
                   subtitle: Text(pl.sourcePath, maxLines: 1, overflow: TextOverflow.ellipsis),
                   trailing: Row(
-mainAxisSize: MainAxisSize.min,
-children: [
-if (isActive) const Icon(Icons.check_circle, color: Colors.green),
-IconButton(
-icon: const Icon(Icons.more_vert),
-onPressed: () => _showPlaylistActions(pl),
-),
-],
-),
-onTap: () => _activatePlaylist(pl),
-);
-},
-),
-);
-}
-Widget _buildDownloadsTab() {
-return Scaffold(
-appBar: AppBar(title: const Text('Библиотека • Загрузки')),
-body: _downloads.isEmpty
-? const Center(
-child: Padding(
-padding: EdgeInsets.all(24),
-child: Text(
-'Скачанные передачи появятся здесь и сразу в Галерее телефона.',
-textAlign: TextAlign.center,
-),
-),
-)
-: ListView.separated(
-itemCount: downloads.length,
-separatorBuilder: (, __) => const Divider(height: 1),
-itemBuilder: (ctx, i) {
-final item = _downloads[i];
-return ListTile(
-leading: Icon(
-item.isDownloading ? Icons.downloading : Icons.play_arrow_rounded,
-color: item.isDownloading ? Colors.lightBlueAccent : Colors.green,
-size: 32,
-),
-title: Text(item.title, style: const TextStyle(fontWeight: FontWeight.w500)),
-subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
-isThreeLine: true,
-trailing: item.isDownloading
-? IconButton(
-icon: const Icon(Icons.stop_circle_outlined, color: Colors.redAccent),
-onPressed: () => setState(() => item.isDownloading = false),
-)
-: IconButton(
-icon: const Icon(Icons.more_vert),
-onPressed: () => showDownloadActions(item),
-),
-onTap: () {
-if (item.savedFilePath != null && !item.isDownloading) {
-Navigator.push(
-context,
-MaterialPageRoute(
-builder: () => PlayerScreen(
-channel: Channel(name: item.title, url: item.savedFilePath!),
-allChannels: const [],
-onStartArchiveDownload: _startRealArchiveDownload,
-),
-),
-);
-}
-},
-);
-},
-),
-);
-}
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (isActive) const Icon(Icons.check_circle, color: Colors.green),
+                      IconButton(
+                        icon: const Icon(Icons.more_vert),
+                        onPressed: () => _showPlaylistActions(pl),
+                      ),
+                    ],
+                  ),
+                  onTap: () => _activatePlaylist(pl),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildDownloadsTab() {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Библиотека • Загрузки')),
+      body: _downloads.isEmpty
+          ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'Скачанные передачи появятся здесь и сразу в Галерее телефона.',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            )
+          : ListView.separated(
+              itemCount: _downloads.length,
+              separatorBuilder: (context, index) => const Divider(height: 1),
+              itemBuilder: (ctx, i) {
+                final item = _downloads[i];
+                return ListTile(
+                  leading: Icon(
+                    item.isDownloading ? Icons.downloading : Icons.play_arrow_rounded,
+                    color: item.isDownloading ? Colors.lightBlueAccent : Colors.green,
+                    size: 32,
+                  ),
+                  title: Text(item.title, style: const TextStyle(fontWeight: FontWeight.w500)),
+                  subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
+                  isThreeLine: true,
+                  trailing: item.isDownloading
+                      ? IconButton(
+                          icon: const Icon(Icons.stop_circle_outlined, color: Colors.redAccent),
+                          onPressed: () => setState(() => item.isDownloading = false),
+                        )
+                      : IconButton(
+                          icon: const Icon(Icons.more_vert),
+                          onPressed: () => _showDownloadActions(item),
+                        ),
+                  onTap: () {
+                    if (item.savedFilePath != null && !item.isDownloading) {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => PlayerScreen(
+                            channel: Channel(name: item.title, url: item.savedFilePath!),
+                            allChannels: const [],
+                            onStartArchiveDownload: _startRealArchiveDownload,
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                );
+              },
+            ),
+    );
+  }
+
   Widget _buildSettingsTab() {
-return Scaffold(
-appBar: AppBar(title: const Text('Настройки')),
-body: ListView(
-children: [
-SwitchListTile(
-title: const Text('Тёмная тема'),
-subtitle: const Text('Переключение светлого и тёмного режима'),
-value: widget.isDark,
-onChanged: widget.onThemeChanged,
-),
-ListTile(
-leading: const Icon(Icons.calendar_month_outlined),
-title: const Text('Адрес телепрограммы (XMLTV)'),
-subtitle: Text(_xmltvUrl.isEmpty ? 'Автопоиск или задать вручную' : _xmltvUrl),
-trailing: const Icon(Icons.chevron_right),
-onTap: _showXmltvDialog,
-),
-ListTile(
-leading: const Icon(Icons.folder_outlined),
-title: const Text('Папка сохранения (Галерея)'),
-subtitle: Text('$_saveFolder (.mp4)'),
-trailing: const Icon(Icons.chevron_right),
-onTap: _showFolderDialog,
-),
-],
-),
-);
-}
+    return Scaffold(
+      appBar: AppBar(title: const Text('Настройки')),
+      body: ListView(
+        children: [
+          SwitchListTile(
+            title: const Text('Тёмная тема'),
+            subtitle: const Text('Переключение светлого и тёмного режима'),
+            value: widget.isDark,
+            onChanged: widget.onThemeChanged,
+          ),
+          ListTile(
+            leading: const Icon(Icons.calendar_month_outlined),
+            title: const Text('Адрес телепрограммы (XMLTV)'),
+            subtitle: Text(_xmltvUrl.isEmpty ? 'Автопоиск или задать вручную' : _xmltvUrl),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _showXmltvDialog,
+          ),
+          ListTile(
+            leading: const Icon(Icons.folder_outlined),
+            title: const Text('Папка сохранения (Галерея)'),
+            subtitle: Text('$_saveFolder (.mp4)'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _showFolderDialog,
+          ),
+        ],
+      ),
+    );
+  }
 }
