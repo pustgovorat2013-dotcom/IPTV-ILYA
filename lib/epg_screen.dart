@@ -17,27 +17,41 @@ class EpgProgram {
 }
 
 class XmltvCache {
-  static String? cachedUrl;
+  static String? cachedSource;
   static String? cachedXml;
 
-  static Future<String?> getXml(String url) async {
-    if (url.isEmpty) return null;
-    if (cachedUrl == url && cachedXml != null) return cachedXml;
+  static Future<String?> getXml(String customUrl) async {
+    final sources = <String>[
+      if (customUrl.isNotEmpty) customUrl,
+      'https://iptvx.one',
+      'https://it999.ru',
+      'https://teleguide.info',
+    ];
 
-    final res = await http.get(
-      Uri.parse(url),
-      headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
-    );
-    if (res.statusCode != 200) return null;
+    for (final url in sources) {
+      if (cachedSource == url && cachedXml != null) return cachedXml;
+      try {
+        final res = await http.get(
+          Uri.parse(url),
+          headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
+        ).timeout(const Duration(seconds: 15));
 
-    List<int> bytes = res.bodyBytes;
-    if (url.toLowerCase().endsWith('.gz') ||
-        (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)) {
-      bytes = gzip.decode(bytes);
+        if (res.statusCode == 200 && res.bodyBytes.length > 1000) {
+          List<int> bytes = res.bodyBytes;
+          if (url.toLowerCase().endsWith('.gz') ||
+              (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)) {
+            bytes = gzip.decode(bytes);
+          }
+          final decoded = utf8.decode(bytes, allowMalformed: true);
+          if (decoded.contains('<programme')) {
+            cachedSource = url;
+            cachedXml = decoded;
+            return cachedXml;
+          }
+        }
+      } catch (_) {}
     }
-    cachedUrl = url;
-    cachedXml = utf8.decode(bytes, allowMalformed: true);
-    return cachedXml;
+    return null;
   }
 }
 
@@ -129,36 +143,33 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
     }
     return utc.toLocal();
   }
-
-  Future<void> _initAndLoad() async {
+    Future<void> _initAndLoad() async {
     setState(() => _isLoading = true);
     final cleanName = _cleanChannelName(widget.channel.name);
 
-    if (widget.xmltvUrl.isNotEmpty) {
-      try {
-        final xml = await XmltvCache.getXml(widget.xmltvUrl);
-        if (xml != null) {
-          if (widget.channel.tvgId.isNotEmpty &&
-              xml.contains('id="${widget.channel.tvgId}"')) {
-            _xmlChannelId = widget.channel.tvgId;
-          } else {
-            final chMatches = RegExp(
-              r'<channel\s+id="([^"]+)"[\s\S]*?<display-name[^>]*>([^<]+)</display-name>',
-              caseSensitive: false,
-            ).allMatches(xml);
+    try {
+      final xml = await XmltvCache.getXml(widget.xmltvUrl);
+      if (xml != null) {
+        if (widget.channel.tvgId.isNotEmpty &&
+            xml.contains('id="${widget.channel.tvgId}"')) {
+          _xmlChannelId = widget.channel.tvgId;
+        } else {
+          final chMatches = RegExp(
+            r'<channel\s+id="([^"]+)"[\s\S]*?<display-name[^>]*>([^<]+)</display-name>',
+            caseSensitive: false,
+          ).allMatches(xml);
 
-            for (final m in chMatches) {
-              final id = m.group(1)!;
-              final dName = _cleanChannelName(m.group(2)!);
-              if (dName == cleanName || dName.contains(cleanName) || cleanName.contains(dName)) {
-                _xmlChannelId = id;
-                break;
-              }
+          for (final m in chMatches) {
+            final id = m.group(1)!;
+            final dName = _cleanChannelName(m.group(2)!);
+            if (dName == cleanName || dName.contains(cleanName) || cleanName.contains(dName)) {
+              _xmlChannelId = id;
+              break;
             }
           }
         }
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
 
     if (_xmlChannelId == null) {
       final knownSlugs = <String, String>{
@@ -203,7 +214,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
 
     await _loadProgramsForDay(_days[_tabController.index]);
   }
-    Future<void> _loadProgramsForDay(DateTime day) async {
+
+  Future<void> _loadProgramsForDay(DateTime day) async {
     setState(() {
       _isLoading = true;
       _programs = [];
@@ -412,22 +424,22 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
                       onTap: () {
                         if (isPast) {
                           widget.onPlayArchive(widget.channel, prog.start, prog.end);
-                        } else {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Эта передача ещё не началась')),
-                          );
-                        }
-                      },
-                    ),
-                    if (isCurrent)
-                      LinearProgressIndicator(
-                        value: progress,
-                        minHeight: 3,
-                      ),
-                  ],
-                );
-              },
-            ),
-    );
-  }
+} else {
+ScaffoldMessenger.of(context).showSnackBar(
+const SnackBar(content: Text('Эта передача ещё не началась')),
+);
+}
+},
+),
+if (isCurrent)
+LinearProgressIndicator(
+value: progress,
+minHeight: 3,
+),
+],
+);
+},
+),
+);
+}
 }
