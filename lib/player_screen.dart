@@ -12,6 +12,8 @@ class PlayerScreen extends StatefulWidget {
   final List<Channel> allChannels;
   final Function(Channel, DateTime, DateTime, String) onStartArchiveDownload;
   final VoidCallback? onFavoriteToggled;
+  final DateTime? archiveStart;
+  final DateTime? archiveEnd;
 
   const PlayerScreen({
     super.key,
@@ -19,6 +21,8 @@ class PlayerScreen extends StatefulWidget {
     required this.allChannels,
     required this.onStartArchiveDownload,
     this.onFavoriteToggled,
+    this.archiveStart,
+    this.archiveEnd,
   });
 
   @override
@@ -29,6 +33,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   late Player _player;
   late VideoController _controller;
   late Channel _currentChannel;
+  DateTime? _archiveStart;
+  DateTime? _archiveEnd;
+  Duration _archiveSeekOffset = Duration.zero;
+  Timer? _archiveClockTimer;
+
   bool _isLocked = false;
   bool _hwPlus = true;
   BoxFit _videoFit = BoxFit.contain;
@@ -46,12 +55,43 @@ class _PlayerScreenState extends State<PlayerScreen> {
   StreamSubscription? _durSub;
   StreamSubscription? _playSub;
 
+  bool get _isTimeIntervalMode =>
+      _archiveStart != null &&
+      _archiveEnd != null &&
+      _archiveEnd!.isAfter(_archiveStart!);
+
+  Duration get _intervalTotalDuration => _isTimeIntervalMode
+      ? _archiveEnd!.difference(_archiveStart!)
+      : Duration.zero;
+
+  Duration get _effectivePosition {
+    if (_isTimeIntervalMode) {
+      final total = _intervalTotalDuration;
+      final cur = _archiveSeekOffset + _position;
+      return cur > total ? total : cur;
+    }
+    return _position;
+  }
+
+  Duration get _effectiveDuration {
+    if (_isTimeIntervalMode) {
+      return _intervalTotalDuration;
+    }
+    return _duration;
+  }
+
   @override
   void initState() {
     super.initState();
     _currentChannel = widget.channel;
+    _archiveStart = widget.archiveStart;
+    _archiveEnd = widget.archiveEnd;
     _initPlayer(useHw: true);
-    _playChannel(_currentChannel);
+    _playChannel(
+      _currentChannel,
+      archiveStart: _archiveStart,
+      archiveEnd: _archiveEnd,
+    );
   }
 
   void _initPlayer({required bool useHw}) {
@@ -97,9 +137,60 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
-  void _playChannel(Channel ch) {
+  String _buildSeekedUrl(String rawUrl, DateTime targetStart, DateTime end) {
+    final utcStart = targetStart.toUtc().millisecondsSinceEpoch ~/ 1000;
+    final utcEnd = end.toUtc().millisecondsSinceEpoch ~/ 1000;
+    final nowUtc = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    final duration = end.difference(targetStart).inSeconds.clamp(10, 7 * 86400);
+    final offset = (nowUtc - utcStart).clamp(10, 7 * 86400);
+
+    var url = rawUrl;
+
+    if (RegExp(r'archive-\d+-(now|\d+)\.m3u8').hasMatch(url)) {
+      url = url.replaceAllMapped(
+        RegExp(r'archive-\d+-(now|\d+)\.m3u8'),
+        (m) => 'archive-$utcStart-${m.group(1)}.m3u8',
+      );
+    }
+
+    if (url.contains('utc=')) {
+      url = url.replaceAll(RegExp(r'utc=\d+'), 'utc=$utcStart');
+    }
+    if (url.contains('lutc=')) {
+      url = url.replaceAll(RegExp(r'lutc=\d+'), 'lutc=$utcEnd');
+    }
+    if (url.contains('duration=')) {
+      url = url.replaceAll(RegExp(r'duration=\d+'), 'duration=$duration');
+    }
+    if (url.contains('timeshift=')) {
+      url = url.replaceAll(RegExp(r'timeshift=\d+'), 'timeshift=$utcStart');
+    }
+    if (url.contains('utcstart=')) {
+      url = url.replaceAll(RegExp(r'utcstart=\d+'), 'utcstart=$utcStart');
+    }
+    if (url.contains('offset=')) {
+      url = url.replaceAll(RegExp(r'offset=-?\d+'), 'offset=-$offset');
+    }
+
+    return url;
+  }
+
+  void _playChannel(
+    Channel ch, {
+    DateTime? archiveStart,
+    DateTime? archiveEnd,
+    Duration seekOffset = Duration.zero,
+  }) {
+    _archiveClockTimer?.cancel();
+    final hasInterval = archiveStart != null &&
+        archiveEnd != null &&
+        archiveEnd.isAfter(archiveStart);
+
     setState(() {
       _currentChannel = ch;
+      _archiveStart = hasInterval ? archiveStart : null;
+      _archiveEnd = hasInterval ? archiveEnd : null;
+      _archiveSeekOffset = hasInterval ? seekOffset : Duration.zero;
       _errorText = null;
       _isBuffering = true;
       _isPlaying = true;
@@ -107,16 +198,24 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _duration = Duration.zero;
     });
 
-    final isLocalFile = ch.url.startsWith('/');
+    final targetUrl = hasInterval
+        ? _buildSeekedUrl(
+            ch.url,
+            archiveStart.add(seekOffset),
+            archiveEnd,
+          )
+        : ch.url;
+
+    final isLocalFile = targetUrl.startsWith('/');
     if (isLocalFile) {
-      _player.open(Media(ch.url), play: true);
+      _player.open(Media(targetUrl), play: true);
     } else {
       final ua = ch.userAgent.isNotEmpty
           ? ch.userAgent
           : 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36';
       _player.open(
         Media(
-          ch.url,
+          targetUrl,
           httpHeaders: {
             'User-Agent': ua,
           },
@@ -124,6 +223,35 @@ class _PlayerScreenState extends State<PlayerScreen> {
         play: true,
       );
     }
+
+    if (hasInterval) {
+      _archiveClockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted || !_isPlaying) return;
+        final total = _intervalTotalDuration;
+        if (_archiveSeekOffset < total) {
+          setState(() {
+            final next = _archiveSeekOffset + const Duration(seconds: 1);
+            _archiveSeekOffset = next > total ? total : next;
+          });
+        }
+      });
+    }
+  }
+
+  void _seekToIntervalOffset(Duration targetOffset) {
+    if (!_isTimeIntervalMode) {
+      _player.seek(targetOffset);
+      return;
+    }
+    final clamped = Duration(
+      seconds: targetOffset.inSeconds.clamp(0, _intervalTotalDuration.inSeconds),
+    );
+    _playChannel(
+      _currentChannel,
+      archiveStart: _archiveStart,
+      archiveEnd: _archiveEnd,
+      seekOffset: clamped,
+    );
   }
 
   void _switchChannel(int delta) {
@@ -155,19 +283,27 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return h > 0 ? '$h:$m:$s' : '$m:$s';
   }
 
+  String _formatClockTime(DateTime dt) {
+    final h = dt.hour.toString().padLeft(2, '0');
+    final m = dt.minute.toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
   void _showArchiveIntervalDialog() {
-    DateTime selectedDate = DateTime.now();
-    TimeOfDay startTime = TimeOfDay.fromDateTime(
-      DateTime.now().subtract(const Duration(hours: 1)),
-    );
-    TimeOfDay endTime = TimeOfDay.now();
+    DateTime selectedDate = _archiveStart ?? DateTime.now();
+    TimeOfDay startTime = _archiveStart != null
+        ? TimeOfDay.fromDateTime(_archiveStart!)
+        : const TimeOfDay(hour: 22, minute: 0);
+    TimeOfDay endTime = _archiveEnd != null
+        ? TimeOfDay.fromDateTime(_archiveEnd!)
+        : const TimeOfDay(hour: 23, minute: 0);
     final titleController = TextEditingController(text: _currentChannel.name);
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Скачать архив в Галерею (.mp4)'),
+          title: const Text('Интервал архива (22:00 - 23:00)'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -231,6 +367,35 @@ class _PlayerScreenState extends State<PlayerScreen> {
               onPressed: () => Navigator.pop(ctx),
               child: const Text('ОТМЕНА'),
             ),
+            TextButton(
+              onPressed: () {
+                final start = DateTime(
+                  selectedDate.year,
+                  selectedDate.month,
+                  selectedDate.day,
+                  startTime.hour,
+                  startTime.minute,
+                );
+                var end = DateTime(
+                  selectedDate.year,
+                  selectedDate.month,
+                  selectedDate.day,
+                  endTime.hour,
+                  endTime.minute,
+                );
+                if (end.isBefore(start) || end.isAtSameMomentAs(start)) {
+                  end = end.add(const Duration(days: 1));
+                }
+                Navigator.pop(ctx);
+                _playChannel(
+                  _currentChannel,
+                  archiveStart: start,
+                  archiveEnd: end,
+                  seekOffset: Duration.zero,
+                );
+              },
+              child: const Text('МОТАТЬ В ПЛЕЕРЕ'),
+            ),
             FilledButton(
               onPressed: () {
                 final start = DateTime(
@@ -240,13 +405,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   startTime.hour,
                   startTime.minute,
                 );
-                final end = DateTime(
+                var end = DateTime(
                   selectedDate.year,
                   selectedDate.month,
                   selectedDate.day,
                   endTime.hour,
                   endTime.minute,
                 );
+                if (end.isBefore(start) || end.isAtSameMomentAs(start)) {
+                  end = end.add(const Duration(days: 1));
+                }
                 Navigator.pop(ctx);
                 widget.onStartArchiveDownload(
                   _currentChannel,
@@ -312,6 +480,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   void dispose() {
+    _archiveClockTimer?.cancel();
     _sleepTimer?.cancel();
     _errSub?.cancel();
     _bufSub?.cancel();
@@ -325,11 +494,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final hasDuration = _duration.inSeconds > 0;
-    final maxSecs = hasDuration ? _duration.inSeconds.toDouble() : 1.0;
-    final curSecs = hasDuration
-        ? _position.inSeconds.toDouble().clamp(0.0, maxSecs)
+    final effPos = _effectivePosition;
+    final effDur = _effectiveDuration;
+    final canSeek = _isTimeIntervalMode || effDur.inSeconds > 0;
+    final maxSecs = canSeek ? effDur.inSeconds.toDouble().clamp(1.0, 86400.0) : 1.0;
+    final curSecs = canSeek
+        ? effPos.inSeconds.toDouble().clamp(0.0, maxSecs)
         : 0.0;
+
+    final leftLabel = _isTimeIntervalMode
+        ? _formatClockTime(_archiveStart!.add(effPos))
+        : _formatDuration(effPos);
+    final rightLabel = _isTimeIntervalMode
+        ? _formatClockTime(_archiveEnd!)
+        : (effDur.inSeconds > 0 ? _formatDuration(effDur) : 'LIVE');
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -367,7 +545,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     ),
                     const SizedBox(height: 12),
                     FilledButton(
-                      onPressed: () => _playChannel(_currentChannel),
+                      onPressed: () => _playChannel(
+                        _currentChannel,
+                        archiveStart: _archiveStart,
+                        archiveEnd: _archiveEnd,
+                        seekOffset: _archiveSeekOffset,
+                      ),
                       child: const Text('Повторить'),
                     ),
                   ],
@@ -418,7 +601,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           if (!mounted) return;
                           setState(() => _hwPlus = nextHw);
                           _initPlayer(useHw: nextHw);
-                          _playChannel(_currentChannel);
+                          _playChannel(
+                            _currentChannel,
+                            archiveStart: _archiveStart,
+                            archiveEnd: _archiveEnd,
+                            seekOffset: _archiveSeekOffset,
+                          );
                           if (mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               SnackBar(
@@ -482,7 +670,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           const PopupMenuItem(
                             value: 'archive',
                             child: Text(
-                              'Скачать архив по времени',
+                              'Интервал архива (22:00 - 23:00)',
                               style: TextStyle(color: Colors.white),
                             ),
                           ),
@@ -507,7 +695,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       Row(
                         children: [
                           Text(
-                            _formatDuration(_position),
+                            leftLabel,
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 12,
@@ -527,8 +715,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 max: maxSecs,
                                 activeColor: Colors.lightBlueAccent,
                                 inactiveColor: Colors.white24,
-                                onChanged: hasDuration
-                                    ? (val) => _player.seek(
+                                onChanged: canSeek
+                                    ? (val) {
+                                        if (_isTimeIntervalMode) {
+                                          setState(() {
+                                            _archiveSeekOffset =
+                                                Duration(seconds: val.toInt());
+                                          });
+                                        }
+                                      }
+                                    : null,
+                                onChangeEnd: canSeek
+                                    ? (val) => _seekToIntervalOffset(
                                           Duration(seconds: val.toInt()),
                                         )
                                     : null,
@@ -536,9 +734,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             ),
                           ),
                           Text(
-                            hasDuration
-                                ? _formatDuration(_duration)
-                                : 'LIVE',
+                            rightLabel,
                             style: const TextStyle(
                               color: Colors.white70,
                               fontSize: 12,
@@ -563,7 +759,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               color: Colors.white,
                               size: 28,
                             ),
-                            onPressed: () => _switchChannel(-1),
+                            onPressed: () {
+                              if (_isTimeIntervalMode) {
+                                _seekToIntervalOffset(
+                                  _archiveSeekOffset -
+                                      const Duration(minutes: 5),
+                                );
+                              } else {
+                                _switchChannel(-1);
+                              }
+                            },
                           ),
                           IconButton(
                             icon: Icon(
@@ -579,7 +784,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               color: Colors.white,
                               size: 28,
                             ),
-                            onPressed: () => _switchChannel(1),
+                            onPressed: () {
+                              if (_isTimeIntervalMode) {
+                                _seekToIntervalOffset(
+                                  _archiveSeekOffset +
+                                      const Duration(minutes: 5),
+                                );
+                              } else {
+                                _switchChannel(1);
+                              }
+                            },
                           ),
                           IconButton(
                             icon: const Icon(
@@ -608,3 +822,4 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 }
+```[cite: 24]
