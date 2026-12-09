@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:file_picker/file_picker.dart';
@@ -8,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'epg_screen.dart';
 import 'models.dart';
 import 'player_screen.dart';
@@ -37,12 +39,14 @@ class _TeleAtlasAppState extends State<TeleAtlasApp> {
   Future<void> _loadTheme() async {
     final prefs = await SharedPreferences.getInstance();
     final isDark = prefs.getBool('isDark') ?? true;
+    if (!mounted) return;
     setState(() => _themeMode = isDark ? ThemeMode.dark : ThemeMode.light);
   }
 
   Future<void> _toggleTheme(bool isDark) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('isDark', isDark);
+    if (!mounted) return;
     setState(() => _themeMode = isDark ? ThemeMode.dark : ThemeMode.light);
   }
 
@@ -120,23 +124,34 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     _loadSavedData();
   }
 
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
   Future<void> _loadSavedData() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() {
       _xmltvUrl = prefs.getString('xmltvUrl') ?? '';
-      _saveFolder = prefs.getString('saveFolder') ?? '/storage/emulated/0/Download';
+      _saveFolder =
+          prefs.getString('saveFolder') ?? '/storage/emulated/0/Download';
     });
+
     final rawPlaylists = prefs.getString('playlists');
     if (rawPlaylists != null) {
       final list = (jsonDecode(rawPlaylists) as List)
-          .map((e) => PlaylistSource.fromJson(e))
+          .map((e) => PlaylistSource.fromJson(e as Map<String, dynamic>))
           .toList();
+      if (!mounted) return;
       setState(() => _playlists = list);
     }
+
     final activeId = prefs.getString('activePlaylistId');
     if (activeId != null && _playlists.any((p) => p.id == activeId)) {
       final target = _playlists.firstWhere((p) => p.id == activeId);
-      _activatePlaylist(target);
+      await _activatePlaylist(target);
     }
   }
 
@@ -156,11 +171,12 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       String content = '';
       if (source.isUrl) {
         final res = await http.get(Uri.parse(source.sourcePath));
-        content = utf8.decode(res.bodyBytes);
+        content = utf8.decode(res.bodyBytes, allowMalformed: true);
       } else {
         content = await File(source.sourcePath).readAsString();
       }
       final parsed = M3uParser.parseWithMeta(content);
+      if (!mounted) return;
       setState(() {
         _activePlaylistId = source.id;
         _channels = parsed.channels;
@@ -198,7 +214,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     final nowUtc = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
     final duration = continuousStream
         ? (nowUtc - utcStart).clamp(60, 7 * 86400)
-        : end.difference(start).inSeconds;
+        : end.difference(start).inSeconds.clamp(1, 7 * 86400);
     final offset = (nowUtc - utcStart).clamp(60, 7 * 86400);
 
     String applyVars(String tpl) {
@@ -210,9 +226,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           .replaceAll('{utc}', '$utcStart')
           .replaceAll('\${start}', '$utcStart')
           .replaceAll('{utcend}', continuousStream ? '$nowUtc' : '$utcEnd')
-          .replaceAll('\${end}', continuousStream ? '$nowUtc' : '$utcEnd')
+          .replaceAll('{end}', continuousStream ? '$nowUtc' : '$utcEnd')
           .replaceAll('{duration}', '$duration')
-          .replaceAll('\${duration}', '$duration')
           .replaceAll('{lutc}', '$nowUtc');
     }
 
@@ -225,7 +240,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
         final sep = ch.url.contains('?') ? '&' : '?';
         return '${ch.url}$sep$clean';
       } else {
-        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
+        final lastSlash = ch.url.lastIndexOf('/');
+        final base = lastSlash != -1 ? ch.url.substring(0, lastSlash + 1) : '';
         return '$base$applied';
       }
     }
@@ -254,7 +270,9 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     if (ch.url.contains('index.m3u8')) {
       candidates.add(ch.url.replaceAll('index.m3u8', flussonicTarget));
       if (continuousStream) {
-        candidates.add(ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
+        candidates.add(
+          ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'),
+        );
       }
     }
     candidates.add('${ch.url}${sep}utc=$utcStart&lutc=$nowUtc');
@@ -265,7 +283,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     return candidates.toSet().toList();
   }
 
-  Future<String?> _pickWorkingStreamUrl(List<String> candidates, String ua) async {
+  Future<String?> _pickWorkingStreamUrl(
+    List<String> candidates,
+    String ua,
+  ) async {
     final headers = {
       'User-Agent': ua.isNotEmpty
           ? ua
@@ -287,7 +308,12 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     return candidates.isNotEmpty ? candidates.first : null;
   }
 
-  Future<void> _playArchiveStream(Channel ch, DateTime start, DateTime end, String progTitle) async {
+  Future<void> _playArchiveStream(
+    Channel ch,
+    DateTime start,
+    DateTime end,
+    String progTitle,
+  ) async {
     final urls = await _buildCandidateArchiveUrls(
       ch,
       start,
@@ -318,36 +344,6 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     );
   }
 
-  Future<List<Uri>> _resolveSegments(String m3u8Url, String ua) async {
-    final headers = {
-      'User-Agent': ua.isNotEmpty
-          ? ua
-          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36',
-    };
-    final res = await http.get(Uri.parse(m3u8Url), headers: headers);
-    if (res.statusCode != 200) return [];
-    final body = utf8.decode(res.bodyBytes, allowMalformed: true);
-    final baseUri = Uri.parse(m3u8Url);
-    final lines = const LineSplitter().convert(body);
-
-    final segments = <Uri>[];
-    String? nestedPlaylist;
-    for (final raw in lines) {
-      final line = raw.trim();
-      if (line.isEmpty || line.startsWith('#')) continue;
-      final resolved = baseUri.resolve(line);
-      if (line.contains('.m3u8')) {
-        nestedPlaylist = resolved.toString();
-      } else {
-        segments.add(resolved);
-      }
-    }
-    if (segments.isEmpty && nestedPlaylist != null) {
-      return _resolveSegments(nestedPlaylist, ua);
-    }
-    return segments;
-  }
-
   Future<void> _startRealArchiveDownload(
     Channel ch,
     DateTime start,
@@ -365,7 +361,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     setState(() => _downloads.insert(0, task));
 
     try {
-      final totalSeconds = end.difference(start).inSeconds.clamp(60, 14400);
+      final durationSec = end.difference(start).inSeconds.clamp(60, 14400);
       final dir = Directory(_saveFolder);
       if (!await dir.exists()) {
         await dir.create(recursive: true);
@@ -374,66 +370,17 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       final safeName = title.replaceAll(RegExp(r'[^\w\sа-яА-ЯёЁ-]'), '_');
       final baseName =
           '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')}_${start.hour.toString().padLeft(2, '0')}-${start.minute.toString().padLeft(2, '0')}_$safeName';
-      final tempTsFile = File('${dir.path}/$baseName.temp.ts');
       final finalMp4File = File('${dir.path}/$baseName.mp4');
 
-      final sink = tempTsFile.openWrite();
-      final downloadedSegmentNames = <String>{};
-      int totalBytes = 0;
-      int collectedSeconds = 0;
+      final candidates = await _buildCandidateArchiveUrls(
+        ch,
+        start,
+        end,
+        continuousStream: false,
+      );
+      final archiveUrl = await _pickWorkingStreamUrl(candidates, ch.userAgent);
 
-      DateTime cursor = start;
-      while (cursor.isBefore(end) && task.isDownloading) {
-        final stepEnd = cursor.add(const Duration(seconds: 60)).isBefore(end)
-            ? cursor.add(const Duration(seconds: 60))
-            : end;
-
-        final candidates = await _buildCandidateArchiveUrls(ch, cursor, stepEnd);
-        List<Uri> stepSegments = [];
-
-        for (final url in candidates) {
-          final segs = await _resolveSegments(url, ch.userAgent);
-          if (segs.isNotEmpty) {
-            stepSegments = segs;
-            break;
-          }
-        }
-
-        if (stepSegments.isEmpty) {
-          cursor = cursor.add(const Duration(seconds: 60));
-          continue;
-        }
-
-        for (final segUri in stepSegments) {
-          if (!task.isDownloading) break;
-          final segKey = segUri.pathSegments.isNotEmpty ? segUri.pathSegments.last : segUri.toString();
-          if (downloadedSegmentNames.contains(segKey)) continue;
-          downloadedSegmentNames.add(segKey);
-
-          final segRes = await http.get(segUri);
-          if (segRes.statusCode == 200) {
-            sink.add(segRes.bodyBytes);
-            totalBytes += segRes.bodyBytes.length;
-            collectedSeconds += 5;
-
-            if (mounted) {
-              setState(() {
-                final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-                final pct = ((collectedSeconds / totalSeconds) * 100).clamp(0, 99).toInt();
-                task.status = 'Скачано: $mb МБ (~$pct%)';
-              });
-            }
-          }
-        }
-
-        cursor = cursor.add(const Duration(seconds: 50));
-      }
-
-      await sink.flush();
-      await sink.close();
-
-      if (totalBytes < 10000) {
-        if (await tempTsFile.exists()) await tempTsFile.delete();
+      if (archiveUrl == null || !task.isDownloading) {
         if (mounted) {
           setState(() {
             task.isDownloading = false;
@@ -444,20 +391,31 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
 
       if (mounted) {
-        setState(() => task.status = 'Упаковка в MP4 для Галереи...');
+        setState(() => task.status = 'Загрузка и упаковка в MP4...');
       }
 
-      final session = await FFmpegKit.execute(
-        '-y -i "${tempTsFile.path}" -c copy -bsf:a aac_adtstoasc "${finalMp4File.path}"',
-      );
+      final ua = ch.userAgent.isNotEmpty
+          ? ch.userAgent
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36';
+
+      final cmd =
+          '-y -user_agent "$ua" -i "$archiveUrl" -t $durationSec -c copy -bsf:a aac_adtstoasc "${finalMp4File.path}"';
+      final session = await FFmpegKit.execute(cmd);
       final rc = await session.getReturnCode();
 
-      if (ReturnCode.isSuccess(rc) && await finalMp4File.exists()) {
-        if (await tempTsFile.exists()) await tempTsFile.delete();
-      } else {
-        if (await tempTsFile.exists()) {
-          await tempTsFile.rename(finalMp4File.path);
+      if (!ReturnCode.isSuccess(rc) ||
+          !await finalMp4File.exists() ||
+          await finalMp4File.length() < 10000) {
+        if (await finalMp4File.exists()) {
+          await finalMp4File.delete();
         }
+        if (mounted) {
+          setState(() {
+            task.isDownloading = false;
+            task.status = 'Не удалось скачать архив за выбранное время';
+          });
+        }
+        return;
       }
 
       try {
@@ -466,10 +424,11 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           '-a',
           'android.intent.action.MEDIA_SCANNER_SCAN_FILE',
           '-d',
-          'file://${finalMp4File.path}'
+          'file://${finalMp4File.path}',
         ]);
       } catch (_) {}
 
+      final totalBytes = await finalMp4File.length();
       if (mounted) {
         setState(() {
           task.isDownloading = false;
@@ -501,25 +460,33 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           children: [
             TextField(
               controller: nameCtrl,
-              decoration: const InputDecoration(labelText: 'Название (например, Мой ТВ)'),
+              decoration: const InputDecoration(
+                labelText: 'Название (например, Мой ТВ)',
+              ),
             ),
             const SizedBox(height: 8),
             TextField(
               controller: urlCtrl,
-              decoration: const InputDecoration(labelText: 'Ссылка на .m3u / .m3u8'),
+              decoration:
+                  const InputDecoration(labelText: 'Ссылка на .m3u / .m3u8'),
             ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
               onPressed: () async {
                 final result = await FilePicker.pickFiles();
-                if (result != null && result.isNotEmpty && result.single.path != null) {
-                  final path = result.single.path!;
+                if (result != null &&
+                    result.files.isNotEmpty &&
+                    result.files.single.path != null) {
+                  final path = result.files.single.path!;
                   final item = PlaylistSource(
                     id: DateTime.now().millisecondsSinceEpoch.toString(),
-                    title: nameCtrl.text.isEmpty ? result.single.name : nameCtrl.text,
+                    title: nameCtrl.text.isEmpty
+                        ? result.files.single.name
+                        : nameCtrl.text,
                     sourcePath: path,
                     isUrl: false,
                   );
+                  if (!mounted) return;
                   setState(() => _playlists.add(item));
                   await _activatePlaylist(item);
                   if (ctx.mounted) Navigator.pop(ctx);
@@ -531,7 +498,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
           FilledButton(
             onPressed: () async {
               if (urlCtrl.text.trim().isEmpty) return;
@@ -541,6 +511,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                 sourcePath: urlCtrl.text.trim(),
                 isUrl: true,
               );
+              if (!mounted) return;
               setState(() => _playlists.add(item));
               await _activatePlaylist(item);
               if (ctx.mounted) Navigator.pop(ctx);
@@ -566,11 +537,15 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
           FilledButton(
             onPressed: () async {
               final prefs = await SharedPreferences.getInstance();
               await prefs.setString('xmltvUrl', ctrl.text.trim());
+              if (!mounted) return;
               setState(() => _xmltvUrl = ctrl.text.trim());
               if (ctx.mounted) Navigator.pop(ctx);
             },
@@ -602,23 +577,29 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
               decoration: const InputDecoration(labelText: 'Путь к папке'),
             ),
             const SizedBox(height: 10),
-            ...presets.map((p) => ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.folder, size: 20),
-                  title: Text(p, style: const TextStyle(fontSize: 12)),
-                  onTap: () => ctrl.text = p,
-                )),
+            ...presets.map(
+              (p) => ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.folder, size: 20),
+                title: Text(p, style: const TextStyle(fontSize: 12)),
+                onTap: () => ctrl.text = p,
+              ),
+            ),
           ],
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Отмена'),
+          ),
           FilledButton(
             onPressed: () async {
               final val = ctrl.text.trim();
               if (val.isNotEmpty) {
                 final prefs = await SharedPreferences.getInstance();
                 await prefs.setString('saveFolder', val);
+                if (!mounted) return;
                 setState(() => _saveFolder = val);
               }
               if (ctx.mounted) Navigator.pop(ctx);
@@ -668,7 +649,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                     title: const Text('Новое название'),
                     content: TextField(controller: ctrl),
                     actions: [
-                      TextButton(onPressed: () => Navigator.pop(dCtx), child: const Text('Отмена')),
+                      TextButton(
+                        onPressed: () => Navigator.pop(dCtx),
+                        child: const Text('Отмена'),
+                      ),
                       FilledButton(
                         onPressed: () async {
                           final newTitle = ctrl.text.trim();
@@ -676,13 +660,18 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                             if (item.savedFilePath != null) {
                               final f = File(item.savedFilePath!);
                               if (await f.exists()) {
-                                final safe = newTitle.replaceAll(RegExp(r'[^\w\sа-яА-ЯёЁ-]'), '_');
+                                final safe = newTitle.replaceAll(
+                                  RegExp(r'[^\w\sа-яА-ЯёЁ-]'),
+                                  '_',
+                                );
                                 final newPath = '${f.parent.path}/$safe.mp4';
                                 await f.rename(newPath);
                                 item.savedFilePath = newPath;
                               }
                             }
-                            setState(() => item.title = newTitle);
+                            if (mounted) {
+                              setState(() => item.title = newTitle);
+                            }
                           }
                           if (dCtx.mounted) Navigator.pop(dCtx);
                         },
@@ -708,13 +697,17 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                       'video/mp4',
                       '--eu',
                       'android.intent.extra.STREAM',
-                      'file://${item.savedFilePath}'
+                      'file://${item.savedFilePath}',
                     ]);
                   } catch (_) {
-                    await Clipboard.setData(ClipboardData(text: item.savedFilePath!));
+                    await Clipboard.setData(
+                      ClipboardData(text: item.savedFilePath!),
+                    );
                     if (mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Путь к файлу скопирован в буфер обмена')),
+                        const SnackBar(
+                          content: Text('Путь к файлу скопирован в буфер обмена'),
+                        ),
                       );
                     }
                   }
@@ -723,14 +716,19 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
             ),
             ListTile(
               leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
-              title: const Text('Удалить запись и файл', style: TextStyle(color: Colors.redAccent)),
+              title: const Text(
+                'Удалить запись и файл',
+                style: TextStyle(color: Colors.redAccent),
+              ),
               onTap: () async {
                 Navigator.pop(ctx);
                 if (item.savedFilePath != null) {
                   final f = File(item.savedFilePath!);
                   if (await f.exists()) await f.delete();
                 }
-                setState(() => _downloads.remove(item));
+                if (mounted) {
+                  setState(() => _downloads.remove(item));
+                }
               },
             ),
           ],
@@ -766,19 +764,25 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                     title: const Text('Название плейлиста'),
                     content: TextField(controller: ctrl),
                     actions: [
-                      TextButton(onPressed: () => Navigator.pop(dCtx), child: const Text('Отмена')),
+                      TextButton(
+                        onPressed: () => Navigator.pop(dCtx),
+                        child: const Text('Отмена'),
+                      ),
                       FilledButton(
                         onPressed: () async {
-                          final idx = _playlists.indexWhere((e) => e.id == pl.id);
+                          final idx =
+                              _playlists.indexWhere((e) => e.id == pl.id);
                           if (idx != -1 && ctrl.text.trim().isNotEmpty) {
-                            setState(() {
-                              _playlists[idx] = PlaylistSource(
-                                id: pl.id,
-                                title: ctrl.text.trim(),
-                                sourcePath: pl.sourcePath,
-                                isUrl: pl.isUrl,
-                              );
-                            });
+                            if (mounted) {
+                              setState(() {
+                                _playlists[idx] = PlaylistSource(
+                                  id: pl.id,
+                                  title: ctrl.text.trim(),
+                                  sourcePath: pl.sourcePath,
+                                  isUrl: pl.isUrl,
+                                );
+                              });
+                            }
                             await _savePlaylists();
                           }
                           if (dCtx.mounted) Navigator.pop(dCtx);
@@ -792,16 +796,21 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
             ),
             ListTile(
               leading: const Icon(Icons.delete_outline, color: Colors.redAccent),
-              title: const Text('Удалить плейлист', style: TextStyle(color: Colors.redAccent)),
+              title: const Text(
+                'Удалить плейлист',
+                style: TextStyle(color: Colors.redAccent),
+              ),
               onTap: () async {
                 Navigator.pop(ctx);
-                setState(() {
-                  _playlists.removeWhere((e) => e.id == pl.id);
-                  if (_activePlaylistId == pl.id) {
-                    _activePlaylistId = null;
-                    _channels = [];
-                  }
-                });
+                if (mounted) {
+                  setState(() {
+                    _playlists.removeWhere((e) => e.id == pl.id);
+                    if (_activePlaylistId == pl.id) {
+                      _activePlaylistId = null;
+                      _channels = [];
+                    }
+                  });
+                }
                 await _savePlaylists();
               },
             ),
@@ -836,11 +845,30 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           );
         },
         destinations: const [
-          NavigationDestination(icon: Icon(Icons.tv_outlined), selectedIcon: Icon(Icons.tv), label: 'Каналы'),
-          NavigationDestination(icon: Icon(Icons.star_outline), selectedIcon: Icon(Icons.star), label: 'Избранное'),
-          NavigationDestination(icon: Icon(Icons.playlist_play), label: 'Плейлисты'),
-          NavigationDestination(icon: Icon(Icons.download_outlined), selectedIcon: Icon(Icons.download), label: 'Загрузки'),
-          NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: 'Настройки'),
+          NavigationDestination(
+            icon: Icon(Icons.tv_outlined),
+            selectedIcon: Icon(Icons.tv),
+            label: 'Каналы',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.star_outline),
+            selectedIcon: Icon(Icons.star),
+            label: 'Избранное',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.playlist_play),
+            label: 'Плейлисты',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.download_outlined),
+            selectedIcon: Icon(Icons.download),
+            label: 'Загрузки',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: 'Настройки',
+          ),
         ],
       ),
     );
@@ -848,7 +876,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
 
   Widget _buildChannelsListTab({required bool onlyFavorites}) {
     final filtered = _channels.where((c) {
-      final matchesSearch = c.name.toLowerCase().contains(_searchQuery.toLowerCase());
+      final matchesSearch =
+          c.name.toLowerCase().contains(_searchQuery.toLowerCase());
       if (onlyFavorites) return matchesSearch && c.isFavorite;
       return matchesSearch;
     }).toList();
@@ -865,7 +894,9 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                 hintText: 'Поиск канала...',
                 prefixIcon: const Icon(Icons.search),
                 isDense: true,
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
               ),
               onChanged: (v) => setState(() => _searchQuery = v),
             ),
@@ -877,7 +908,9 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
               child: Text(
                 onlyFavorites
                     ? 'Нажмите на звёздочку в плеере, чтобы добавить канал в избранное'
-                    : (_channels.isEmpty ? 'Добавьте плейлист во вкладке «Плейлисты»' : 'Каналы не найдены'),
+                    : (_channels.isEmpty
+                        ? 'Добавьте плейлист во вкладке «Плейлисты»'
+                        : 'Каналы не найдены'),
                 textAlign: TextAlign.center,
               ),
             )
@@ -899,11 +932,17 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                         ? Image.network(
                             ch.logo,
                             fit: BoxFit.contain,
-                            errorBuilder: (c, e, s) => const Icon(Icons.live_tv, color: Colors.black),
+                            errorBuilder: (c, e, s) => const Icon(
+                              Icons.live_tv,
+                              color: Colors.black,
+                            ),
                           )
                         : const Icon(Icons.live_tv, color: Colors.black),
                   ),
-                  title: Text(ch.name, style: const TextStyle(fontWeight: FontWeight.w500)),
+                  title: Text(
+                    ch.name,
+                    style: const TextStyle(fontWeight: FontWeight.w500),
+                  ),
                   subtitle: Text(ch.group),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -913,7 +952,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                           ch.isFavorite ? Icons.star : Icons.star_border,
                           color: ch.isFavorite ? Colors.amber : null,
                         ),
-                        onPressed: () => setState(() => ch.isFavorite = !ch.isFavorite),
+                        onPressed: () =>
+                            setState(() => ch.isFavorite = !ch.isFavorite),
                       ),
                       IconButton(
                         icon: const Icon(Icons.chevron_right, size: 28),
@@ -932,8 +972,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                                       builder: (context) => PlayerScreen(
                                         channel: ch,
                                         allChannels: _channels,
-                                        onStartArchiveDownload: _startRealArchiveDownload,
-                                        onFavoriteToggled: () => setState(() {}),
+                                        onStartArchiveDownload:
+                                            _startRealArchiveDownload,
+                                        onFavoriteToggled: () =>
+                                            setState(() {}),
                                       ),
                                     ),
                                   );
@@ -971,7 +1013,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       appBar: AppBar(
         title: const Text('Плейлисты'),
         actions: [
-          IconButton(icon: const Icon(Icons.add), onPressed: _showAddPlaylistDialog),
+          IconButton(
+            icon: const Icon(Icons.add),
+            onPressed: _showAddPlaylistDialog,
+          ),
         ],
       ),
       body: _playlists.isEmpty
@@ -984,11 +1029,16 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                 return ListTile(
                   leading: Icon(pl.isUrl ? Icons.link : Icons.description),
                   title: Text(pl.title),
-                  subtitle: Text(pl.sourcePath, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    pl.sourcePath,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      if (isActive) const Icon(Icons.check_circle, color: Colors.green),
+                      if (isActive)
+                        const Icon(Icons.check_circle, color: Colors.green),
                       IconButton(
                         icon: const Icon(Icons.more_vert),
                         onPressed: () => _showPlaylistActions(pl),
@@ -1022,17 +1072,30 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                 final item = _downloads[i];
                 return ListTile(
                   leading: Icon(
-                    item.isDownloading ? Icons.downloading : Icons.play_arrow_rounded,
-                    color: item.isDownloading ? Colors.lightBlueAccent : Colors.green,
+                    item.isDownloading
+                        ? Icons.downloading
+                        : Icons.play_arrow_rounded,
+                    color: item.isDownloading
+                        ? Colors.lightBlueAccent
+                        : Colors.green,
                     size: 32,
                   ),
-                  title: Text(item.title, style: const TextStyle(fontWeight: FontWeight.w500)),
-                  subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
+                  title: Text(
+                    item.title,
+                    style: const TextStyle(fontWeight: FontWeight.w500),
+                  ),
+                  subtitle: Text(
+                    '${item.channelName} • ${item.intervalText}\n${item.status}',
+                  ),
                   isThreeLine: true,
                   trailing: item.isDownloading
                       ? IconButton(
-                          icon: const Icon(Icons.stop_circle_outlined, color: Colors.redAccent),
-                          onPressed: () => setState(() => item.isDownloading = false),
+                          icon: const Icon(
+                            Icons.stop_circle_outlined,
+                            color: Colors.redAccent,
+                          ),
+                          onPressed: () =>
+                              setState(() => item.isDownloading = false),
                         )
                       : IconButton(
                           icon: const Icon(Icons.more_vert),
@@ -1044,7 +1107,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                         context,
                         MaterialPageRoute(
                           builder: (context) => PlayerScreen(
-                            channel: Channel(name: item.title, url: item.savedFilePath!),
+                            channel: Channel(
+                              name: item.title,
+                              url: item.savedFilePath!,
+                            ),
                             allChannels: const [],
                             onStartArchiveDownload: _startRealArchiveDownload,
                           ),
@@ -1072,7 +1138,9 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           ListTile(
             leading: const Icon(Icons.calendar_month_outlined),
             title: const Text('Адрес телепрограммы (XMLTV)'),
-            subtitle: Text(_xmltvUrl.isEmpty ? 'Автопоиск или задать вручную' : _xmltvUrl),
+            subtitle: Text(
+              _xmltvUrl.isEmpty ? 'Автопоиск или задать вручную' : _xmltvUrl,
+            ),
             trailing: const Icon(Icons.chevron_right),
             onTap: _showXmltvDialog,
           ),
