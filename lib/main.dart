@@ -164,7 +164,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-    void _showAddPlaylistDialog() {
+  void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
 
@@ -188,11 +188,11 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
             OutlinedButton.icon(
               onPressed: () async {
                 final result = await FilePicker.pickFiles();
-                if (result != null && result.files.single.path != null) {
-                  final path = result.files.single.path!;
+                if (result != null && result.isNotEmpty && result.single.path != null) {
+                  final path = result.single.path!;
                   final item = PlaylistSource(
                     id: DateTime.now().millisecondsSinceEpoch.toString(),
-                    title: nameCtrl.text.isEmpty ? result.files.single.name : nameCtrl.text,
+                    title: nameCtrl.text.isEmpty ? result.single.name : nameCtrl.text,
                     sourcePath: path,
                     isUrl: false,
                   );
