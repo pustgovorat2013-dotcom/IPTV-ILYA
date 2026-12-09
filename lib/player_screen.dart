@@ -110,7 +110,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       child: Text('Начало: ${startTime.format(ctx)}'),
                     ),
                   ),
-                  const SizedBox 8,
+                  const SizedBox(width: 8),
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () async {
@@ -143,7 +143,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
   }
-
   void _openExtendedMenu() {
     showModalBottomSheet(
       context: context,
@@ -279,7 +278,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       onPressed: () => _switchChannel(-1),
                     ),
                     IconButton(
-                      icon: const Icon(Icons.play_pause, color: Colors.white, size: 32),
+                      icon: const Icon(Icons.pause_circle_filled, color: Colors.white, size: 34),
                       onPressed: () => _player.playOrPause(),
                     ),
                     IconButton(
@@ -287,16 +286,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       onPressed: () => _switchChannel(1),
                     ),
                     IconButton(
-icon: const Icon(Icons.download, color: Colors.white, size: 28),
-onPressed: _showArchiveIntervalDialog,
-),
-],
-),
-),
-),
-],
-],
-),
-);
-}
+                      icon: const Icon(Icons.download, color: Colors.white, size: 28),
+                      onPressed: _showArchiveIntervalDialog,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
