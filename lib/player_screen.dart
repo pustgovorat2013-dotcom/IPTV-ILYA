@@ -26,9 +26,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
   late final VideoController _controller;
   late Channel _currentChannel;
   bool _isLocked = false;
+  bool _hwPlus = true;
   BoxFit _videoFit = BoxFit.contain;
   Timer? _sleepTimer;
   int? _sleepMinutesLeft;
+  bool _isRecording = false;
 
   @override
   void initState() {
@@ -41,7 +43,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _playChannel(Channel ch) {
     setState(() => _currentChannel = ch);
-    _player.open(Media(ch.url));
+    _player.open(
+      Media(
+        ch.url,
+        httpHeaders: const {
+          'User-Agent': 'VLC/3.0.18 LibVLC/3.0.18',
+          'Accept': '*/*',
+        },
+      ),
+    );
   }
 
   void _switchChannel(int delta) {
@@ -65,15 +75,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _showArchiveIntervalDialog() {
     DateTime selectedDate = DateTime.now();
-    TimeOfDay startTime = const TimeOfDay(hour: 12, minute: 0);
-    TimeOfDay endTime = const TimeOfDay(hour: 13, minute: 0);
+    TimeOfDay startTime = TimeOfDay.fromDateTime(DateTime.now().subtract(const Duration(hours: 1)));
+    TimeOfDay endTime = TimeOfDay.now();
     final titleController = TextEditingController(text: _currentChannel.name);
 
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Интервал архива'),
+          title: const Text('Скачать архив'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -107,7 +117,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         final t = await showTimePicker(context: ctx, initialTime: startTime);
                         if (t != null) setDialogState(() => startTime = t);
                       },
-                      child: Text('Начало: ${startTime.format(ctx)}'),
+                      child: Text('С: ${startTime.format(ctx)}'),
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -117,7 +127,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         final t = await showTimePicker(context: ctx, initialTime: endTime);
                         if (t != null) setDialogState(() => endTime = t);
                       },
-                      child: Text('Конец: ${endTime.format(ctx)}'),
+                      child: Text('До: ${endTime.format(ctx)}'),
                     ),
                   ),
                 ],
@@ -133,7 +143,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 Navigator.pop(ctx);
                 widget.onStartArchiveDownload(_currentChannel, start, end, titleController.text);
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Добавлено в очередь загрузок')),
+                  const SnackBar(content: Text('Скачивание запущено (см. вкладку Загрузки)')),
                 );
               },
               child: const Text('СКАЧАТЬ'),
@@ -143,58 +153,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
   }
-  void _openExtendedMenu() {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.download_for_offline),
-              title: const Text('Скачать архив по интервалу'),
-              subtitle: const Text('Задать дату и время начала/конца'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _showArchiveIntervalDialog();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.lock),
-              title: const Text('Блокировка экрана'),
-              onTap: () {
-                Navigator.pop(ctx);
-                setState(() => _isLocked = true);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.aspect_ratio),
-              title: const Text('Соотношение сторон'),
-              subtitle: Text(_videoFit == BoxFit.contain ? 'Вписать в экран' : 'Растянуть'),
-              onTap: () {
-                setState(() {
-                  _videoFit = _videoFit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
-                });
-                Navigator.pop(ctx);
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.bedtime),
-              title: const Text('Таймер сна'),
-              subtitle: Text(_sleepMinutesLeft != null ? 'Осталось $_sleepMinutesLeft мин.' : 'Выключен'),
-              onTap: () {
-                Navigator.pop(ctx);
-                _showSleepDialog();
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showSleepDialog() {
+    void _showSleepDialog() {
     showDialog(
       context: context,
       builder: (ctx) => SimpleDialog(
@@ -212,6 +171,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 
+  void _showChannelsQuickSheet() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF1E1E1E),
+      builder: (ctx) => ListView.builder(
+        itemCount: widget.allChannels.length,
+        itemBuilder: (c, i) {
+          final item = widget.allChannels[i];
+          return ListTile(
+            title: Text(item.name, style: const TextStyle(color: Colors.white)),
+            trailing: item.url == _currentChannel.url
+                ? const Icon(Icons.play_arrow, color: Colors.lightBlueAccent)
+                : null,
+            onTap: () {
+              Navigator.pop(ctx);
+              _playChannel(item);
+            },
+          );
+        },
+      ),
+    );
+  }
+
   @override
   void dispose() {
     _sleepTimer?.cancel();
@@ -222,6 +204,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final now = TimeOfDay.now();
+    final nextHour = TimeOfDay(hour: (now.hour + 1) % 24, minute: 0);
+
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -235,11 +220,11 @@ class _PlayerScreenState extends State<PlayerScreen> {
           if (_isLocked)
             Positioned(
               top: 40,
-              left: 20,
-              child: FilledButton.icon(
+              left: 16,
+              child: IconButton(
+                style: IconButton.styleFrom(backgroundColor: Colors.black54),
+                icon: const Icon(Icons.lock_open, color: Colors.white),
                 onPressed: () => setState(() => _isLocked = false),
-                icon: const Icon(Icons.lock_open),
-                label: const Text('Разблокировать'),
               ),
             )
           else ...[
@@ -247,55 +232,170 @@ class _PlayerScreenState extends State<PlayerScreen> {
               top: 0,
               left: 0,
               right: 0,
-              child: AppBar(
-                backgroundColor: Colors.black54,
-                foregroundColor: Colors.white,
-                title: Text(_currentChannel.name, overflow: TextOverflow.ellipsis),
-                actions: [
-                  IconButton(
-                    icon: const Icon(Icons.tune),
-                    tooltip: 'Меню канала',
-                    onPressed: _openExtendedMenu,
+              child: SafeArea(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                  color: Colors.black54,
+                  child: Row(
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.arrow_back, color: Colors.white),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                      Expanded(
+                        child: Text(
+                          _currentChannel.name,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w500,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          setState(() => _hwPlus = !_hwPlus);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(_hwPlus ? 'Декодер: HW+' : 'Декодер: SW')),
+                          );
+                        },
+                        child: Text(
+                          _hwPlus ? 'HW+' : 'SW',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.closed_caption_outlined, color: Colors.white),
+                        onPressed: () {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Аудиодорожки и субтитры: Авто')),
+                          );
+                        },
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          _currentChannel.isFavorite ? Icons.star : Icons.star_border,
+                          color: _currentChannel.isFavorite ? Colors.amber : Colors.white,
+                        ),
+                        onPressed: () => setState(() => _currentChannel.isFavorite = !_currentChannel.isFavorite),
+                      ),
+                      PopupMenuButton<String>(
+                        icon: const Icon(Icons.more_vert, color: Colors.white),
+                        color: const Color(0xFF2B2B2B),
+                        onSelected: (value) {
+                          if (value == 'lock') setState(() => _isLocked = true);
+                          if (value == 'sleep') _showSleepDialog();
+                          if (value == 'archive') _showArchiveIntervalDialog();
+                          if (value == 'record') {
+                            setState(() => _isRecording = !_isRecording);
+                            _showArchiveIntervalDialog();
+                          }
+                        },
+                        itemBuilder: (ctx) => [
+                          const PopupMenuItem(
+                            value: 'lock',
+                            child: Text('Блокировка экрана', style: TextStyle(color: Colors.white)),
+                          ),
+                          PopupMenuItem(
+                            value: 'sleep',
+                            child: Text(
+                              _sleepMinutesLeft != null ? 'Таймер сна ($_sleepMinutesLeft мин)' : 'Таймер сна',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ),
+                          const PopupMenuItem(
+                            value: 'archive',
+                            child: Text('Скачать архив по времени', style: TextStyle(color: Colors.white)),
+                          ),
+                          PopupMenuItem(
+                            value: 'record',
+                            child: Text(
+                              _isRecording ? 'Остановить запись' : 'Начать запись',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ),
             ),
             Positioned(
-              bottom: 24,
-              left: 16,
-              right: 16,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                decoration: BoxDecoration(
+              bottom: 0,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
                   color: Colors.black54,
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.skip_previous, color: Colors.white, size: 30),
-                      onPressed: () => _switchChannel(-1),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.pause_circle_filled, color: Colors.white, size: 34),
-                      onPressed: () => _player.playOrPause(),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.skip_next, color: Colors.white, size: 30),
-                      onPressed: () => _switchChannel(1),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.download, color: Colors.white, size: 28),
-                      onPressed: _showArchiveIntervalDialog,
-                    ),
-                  ],
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            '${now.hour.toString().padLeft(2, '0')}:00',
+                            style: const TextStyle(color: Colors.white70, fontSize: 12),
+                          ),
+                          Expanded(
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 2,
+                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                              ),
+                              child: Slider(
+                                value: now.minute / 60.0,
+                                activeColor: Colors.lightBlueAccent,
+                                inactiveColor: Colors.white24,
+                                onChanged: (_) {},
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '${nextHour.hour.toString().padLeft(2, '0')}:00',
+                            style: const TextStyle(color: Colors.white70, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.playlist_play, color: Colors.white, size: 28),
+                            onPressed: _showChannelsQuickSheet,
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.skip_previous, color: Colors.white, size: 30),
+                            onPressed: () => _switchChannel(-1),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.pause, color: Colors.white, size: 34),
+                            onPressed: () => _player.playOrPause(),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.skip_next, color: Colors.white, size: 30),
+                            onPressed: () => _switchChannel(1),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.crop_free, color: Colors.white, size: 26),
+                            onPressed: () {
+                              setState(() {
+                                _videoFit = _videoFit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
           ],
         ],
       ),
-    );
-  }
+);
+}
 }
