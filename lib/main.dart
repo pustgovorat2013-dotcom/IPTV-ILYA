@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'epg_screen.dart';
 import 'models.dart';
 import 'player_screen.dart';
 
@@ -50,12 +51,12 @@ class _TeleAtlasAppState extends State<TeleAtlasApp> {
       themeMode: _themeMode,
       theme: ThemeData(
         useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF1B5E4B),
+        colorSchemeSeed: const Color(0xFF1565C0),
         brightness: Brightness.light,
       ),
       darkTheme: ThemeData(
         useMaterial3: true,
-        colorSchemeSeed: const Color(0xFF1B5E4B),
+        colorSchemeSeed: const Color(0xFF1565C0),
         brightness: Brightness.dark,
       ),
       home: HomePagerScreen(
@@ -72,13 +73,17 @@ class DownloadTask {
   final String intervalText;
   final String archiveUrl;
   String status;
+  bool isDownloading;
+  String? savedFilePath;
 
   DownloadTask({
     required this.title,
     required this.channelName,
     required this.intervalText,
     required this.archiveUrl,
-    this.status = 'Подготовлено к скачиванию',
+    this.status = 'Ожидание...',
+    this.isDownloading = true,
+    this.savedFilePath,
   });
 }
 
@@ -104,9 +109,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
   String? _activePlaylistId;
   List<Channel> _channels = [];
   String _searchQuery = '';
-  String _selectedTabFilter = 'ВСЕ КАНАЛЫ';
   final List<DownloadTask> _downloads = [];
-  final String _fileTemplate = '{date} {time} — {channel} — {title}';
 
   @override
   void initState() {
@@ -164,7 +167,133 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-  void _showAddPlaylistDialog() {
+
+  String _buildArchiveUrl(Channel ch, DateTime start, DateTime end) {
+    final utcStart = start.toUtc().millisecondsSinceEpoch ~/ 1000;
+    final duration = end.difference(start).inSeconds;
+    final sep = ch.url.contains('?') ? '&' : '?';
+    return '${ch.url}${sep}utc=$utcStart&lutc=$utcStart&duration=$duration';
+  }
+
+  void _playArchiveStream(Channel ch, DateTime start, DateTime end) {
+    final archiveCh = Channel(
+      name: '${ch.name} (Архив)',
+      url: _buildArchiveUrl(ch, start, end),
+      logo: ch.logo,
+      group: ch.group,
+    );
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PlayerScreen(
+          channel: archiveCh,
+          allChannels: _channels,
+          onStartArchiveDownload: _startRealArchiveDownload,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _startRealArchiveDownload(
+    Channel ch,
+    DateTime start,
+    DateTime end,
+    String title,
+  ) async {
+    final archiveLink = _buildArchiveUrl(ch, start, end);
+    final task = DownloadTask(
+      title: title,
+      channelName: ch.name,
+      intervalText:
+          '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')} ${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')} - ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}',
+      archiveUrl: archiveLink,
+      status: 'Получение списка сегментов...',
+    );
+
+    setState(() => _downloads.insert(0, task));
+
+    try {
+      final dir = Directory('/storage/emulated/0/Download/TeleAtlas');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+
+      final safeName = title.replaceAll(RegExp(r'[^\w\sа-яА-ЯёЁ-]'), '_');
+      final fileName = '${start.year}-${start.month}-${start.day}_${start.hour}-${start.minute}_$safeName.ts';
+      final outFile = File('${dir.path}/$fileName');
+
+      final m3u8Res = await http.get(
+        Uri.parse(archiveLink),
+        headers: {'User-Agent': 'Mozilla/5.0'},
+      );
+
+      if (m3u8Res.statusCode != 200) {
+        setState(() {
+          task.isDownloading = false;
+          task.status = 'Ошибка сервера: код ${m3u8Res.statusCode}';
+        });
+        return;
+      }
+
+      final body = utf8.decode(m3u8Res.bodyBytes, allowMalformed: true);
+      final baseUri = Uri.parse(archiveLink);
+      final lines = const LineSplitter().convert(body);
+
+      final segmentUrls = <Uri>[];
+      for (final line in lines) {
+        final trimmed = line.trim();
+        if (trimmed.isNotEmpty && !trimmed.startsWith('#')) {
+          segmentUrls.add(baseUri.resolve(trimmed));
+        }
+      }
+
+      if (segmentUrls.isEmpty) {
+        setState(() {
+          task.isDownloading = false;
+          task.status = 'Архив не найден на сервере провайдера';
+        });
+        return;
+      }
+
+      final sink = outFile.openWrite();
+      int totalBytes = 0;
+
+      for (int i = 0; i < segmentUrls.length; i++) {
+        if (!task.isDownloading) break;
+        final segRes = await http.get(segmentUrls[i]);
+        if (segRes.statusCode == 200) {
+          sink.add(segRes.bodyBytes);
+          totalBytes += segRes.bodyBytes.length;
+          if (mounted) {
+            setState(() {
+              final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
+              task.status = 'Скачано: $mb МБ (${i + 1}/${segmentUrls.length})';
+            });
+          }
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+
+      if (mounted) {
+        setState(() {
+          task.isDownloading = false;
+          task.savedFilePath = outFile.path;
+          final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
+          task.status = 'Готово ($mb МБ) • Папка Download/TeleAtlas';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          task.isDownloading = false;
+          task.status = 'Ошибка: $e';
+        });
+      }
+    }
+  }
+    void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
 
@@ -228,26 +357,6 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     );
   }
 
-  void _addArchiveDownload(Channel ch, DateTime start, DateTime end, String title) {
-    final utcStart = start.toUtc().millisecondsSinceEpoch ~/ 1000;
-    final duration = end.difference(start).inSeconds;
-    final sep = ch.url.contains('?') ? '&' : '?';
-    final archiveLink = '${ch.url}${sep}utc=$utcStart&lutc=$utcStart&duration=$duration';
-
-    setState(() {
-      _downloads.insert(
-        0,
-        DownloadTask(
-          title: title,
-          channelName: ch.name,
-          intervalText:
-              '${start.day}.${start.month} ${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')} - ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}',
-          archiveUrl: archiveLink,
-        ),
-      );
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -255,7 +364,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
         controller: _pageController,
         onPageChanged: (idx) => setState(() => _currentIndex = idx),
         children: [
-          _buildChannelsTab(),
+          _buildChannelsListTab(onlyFavorites: false),
+          _buildChannelsListTab(onlyFavorites: true),
           _buildPlaylistsTab(),
           _buildDownloadsTab(),
           _buildSettingsTab(),
@@ -273,6 +383,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
         },
         destinations: const [
           NavigationDestination(icon: Icon(Icons.tv_outlined), selectedIcon: Icon(Icons.tv), label: 'Каналы'),
+          NavigationDestination(icon: Icon(Icons.star_outline), selectedIcon: Icon(Icons.star), label: 'Избранное'),
           NavigationDestination(icon: Icon(Icons.playlist_play), label: 'Плейлисты'),
           NavigationDestination(icon: Icon(Icons.download_outlined), selectedIcon: Icon(Icons.download), label: 'Загрузки'),
           NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings), label: 'Настройки'),
@@ -281,46 +392,28 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     );
   }
 
-  Widget _buildChannelsTab() {
+  Widget _buildChannelsListTab({required bool onlyFavorites}) {
     final filtered = _channels.where((c) {
       final matchesSearch = c.name.toLowerCase().contains(_searchQuery.toLowerCase());
-      if (_selectedTabFilter == 'ИЗБРАННОЕ') return matchesSearch && c.isFavorite;
+      if (onlyFavorites) return matchesSearch && c.isFavorite;
       return matchesSearch;
     }).toList();
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Телеатлас • Каналы'),
+        title: Text(onlyFavorites ? 'Избранное' : 'Телеатлас • Каналы'),
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(96),
+          preferredSize: const Size.fromHeight(56),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Column(
-              children: [
-                TextField(
-                  decoration: InputDecoration(
-                    hintText: 'Поиск канала...',
-                    prefixIcon: const Icon(Icons.search),
-                    isDense: true,
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onChanged: (v) => setState(() => _searchQuery = v),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: ['ИЗБРАННОЕ', 'ВСЕ КАНАЛЫ'].map((tab) {
-                    final selected = _selectedTabFilter == tab;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: Text(tab),
-                        selected: selected,
-                        onSelected: (_) => setState(() => _selectedTabFilter = tab),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ],
+            child: TextField(
+              decoration: InputDecoration(
+                hintText: 'Поиск канала...',
+                prefixIcon: const Icon(Icons.search),
+                isDense: true,
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              onChanged: (v) => setState(() => _searchQuery = v),
             ),
           ),
         ),
@@ -328,24 +421,59 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       body: filtered.isEmpty
           ? Center(
               child: Text(
-                _channels.isEmpty ? 'Добавьте плейлист во вкладке «Плейлисты»' : 'Каналы не найдены',
+                onlyFavorites
+                    ? 'Нажмите на звёздочку в плеере, чтобы добавить канал в избранное'
+                    : (_channels.isEmpty ? 'Добавьте плейлист во вкладке «Плейлисты»' : 'Каналы не найдены'),
+                textAlign: TextAlign.center,
               ),
             )
-          : ListView.builder(
+          : ListView.separated(
               itemCount: filtered.length,
+              separatorBuilder: (_, __) => const Divider(height: 1),
               itemBuilder: (ctx, i) {
                 final ch = filtered[i];
                 return ListTile(
-                  leading: CircleAvatar(
-                    backgroundImage: ch.logo.isNotEmpty ? NetworkImage(ch.logo) : null,
-                    child: ch.logo.isEmpty ? const Icon(Icons.live_tv) : null,
+                  leading: Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: ch.logo.isNotEmpty
+                        ? Image.network(ch.logo, fit: BoxFit.contain, errorBuilder: (_, __, ___) => const Icon(Icons.live_tv, color: Colors.black))
+                        : const Icon(Icons.live_tv, color: Colors.black),
                   ),
-                  title: Text(ch.name),
+                  title: Text(ch.name, style: const TextStyle(fontWeight: FontWeight.w500)),
                   subtitle: Text(ch.group),
-                  trailing: IconButton(
-                    icon: Icon(ch.isFavorite ? Icons.star : Icons.star_border,
-                        color: ch.isFavorite ? Colors.amber : null),
-                    onPressed: () => setState(() => ch.isFavorite = !ch.isFavorite),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                          ch.isFavorite ? Icons.star : Icons.star_border,
+                          color: ch.isFavorite ? Colors.amber : null,
+                        ),
+                        onPressed: () => setState(() => ch.isFavorite = !ch.isFavorite),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.chevron_right, size: 28),
+                        tooltip: 'Программа и архив',
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => ChannelScheduleScreen(
+                                channel: ch,
+                                onPlayArchive: _playArchiveStream,
+                                onDownloadArchive: _startRealArchiveDownload,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ),
                   onTap: () {
                     Navigator.push(
@@ -354,7 +482,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                         builder: (_) => PlayerScreen(
                           channel: ch,
                           allChannels: _channels,
-                          onStartArchiveDownload: _addArchiveDownload,
+                          onStartArchiveDownload: _startRealArchiveDownload,
                         ),
                       ),
                     );
@@ -400,7 +528,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
               child: Padding(
                 padding: EdgeInsets.all(24),
                 child: Text(
-                  'Откройте любой канал и нажмите иконку загрузки, чтобы задать интервал времени для скачивания.',
+                  'Нажмите на стрелку > рядом с каналом или иконку загрузки в плеере, чтобы скачать передачу в папку Download/TeleAtlas.',
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -410,31 +538,39 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
               itemBuilder: (ctx, i) {
                 final item = _downloads[i];
                 return ListTile(
-                  leading: const Icon(Icons.movie_creation_outlined),
-                  title: Text(item.title),
-                  subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
-                  isThreeLine: true,
-                );
-              },
-            ),
-    );
-  }
-
-  Widget _buildSettingsTab() {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Настройки')),
-      body: ListView(
-        children: [
-          SwitchListTile(
-            title: const Text('Тёмная тема'),
+                  leading: Icon(
+                    item.isDownloading ? Icons.downloading : Icons.video_file_outlined,
+                    color: item.isDownloading ? Colors.lightBlueAccent : Colors.green,
+),
+title: Text(item.title),
+subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
+isThreeLine: true,
+trailing: item.isDownloading
+? IconButton(
+icon: const Icon(Icons.stop_circle_outlined, color: Colors.redAccent),
+onPressed: () => setState(() => item.isDownloading = false),
+)
+: null,
+);
+},
+),
+);
+}
+Widget _buildSettingsTab() {
+return Scaffold(
+appBar: AppBar(title: const Text('Настройки')),
+body: ListView(
+children: [
+SwitchListTile(
+title: const Text('Тёмная тема'),
 subtitle: const Text('Переключение светлого и тёмного режима'),
 value: widget.isDark,
 onChanged: widget.onThemeChanged,
 ),
-ListTile(
-title: const Text('Имя файла при скачивании'),
-subtitle: Text(_fileTemplate),
-leading: const Icon(Icons.text_fields),
+const ListTile(
+title: Text('Папка сохранения архивов'),
+subtitle: Text('/storage/emulated/0/Download/TeleAtlas'),
+leading: Icon(Icons.folder_outlined),
 ),
 ],
 ),
