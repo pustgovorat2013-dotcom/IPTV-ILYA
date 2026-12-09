@@ -164,7 +164,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-  void _showAddPlaylistDialog() {
+    void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
 
@@ -187,7 +187,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
             const SizedBox(height: 12),
             OutlinedButton.icon(
               onPressed: () async {
-                final result = await FilePicker.platform.pickFiles();
+                final result = await FilePicker.pickFiles();
                 if (result != null && result.files.single.path != null) {
                   final path = result.files.single.path!;
                   final item = PlaylistSource(
