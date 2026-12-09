@@ -1,4 +1,4 @@
-name: teleatlas_iptv
+name: Мишка 🥰 💋 🤗 
 description: IPTV Player with Archive Downloader
 publish_to: 'none'
 version: 1.0.0+1
@@ -16,6 +16,7 @@ dependencies:
   media_kit: ^1.1.10
   media_kit_video: ^1.2.4
   media_kit_libs_video: ^1.0.4
+  ffmpeg_kit_flutter_new: any
 
 flutter:
   uses-material-design: true
