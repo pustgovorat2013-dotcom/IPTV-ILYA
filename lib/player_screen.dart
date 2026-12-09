@@ -26,31 +26,59 @@ class _PlayerScreenState extends State<PlayerScreen> {
   late final VideoController _controller;
   late Channel _currentChannel;
   bool _isLocked = false;
-  bool _hwPlus = true;
+  bool _hwPlus = false;
   BoxFit _videoFit = BoxFit.contain;
   Timer? _sleepTimer;
   int? _sleepMinutesLeft;
   bool _isRecording = false;
+  String? _errorText;
+  bool _isBuffering = true;
 
   @override
   void initState() {
     super.initState();
     _currentChannel = widget.channel;
-    _player = Player();
-    _controller = VideoController(_player);
+    _player = Player(
+      configuration: const PlayerConfiguration(
+        bufferSize: 32 * 1024 * 1024,
+      ),
+    );
+    _controller = VideoController(
+      _player,
+      configuration: const VideoControllerConfiguration(
+        enableHardwareAcceleration: false,
+      ),
+    );
+
+    _player.stream.error.listen((err) {
+      if (mounted) {
+        setState(() => _errorText = err);
+      }
+    });
+
+    _player.stream.buffering.listen((buf) {
+      if (mounted) {
+        setState(() => _isBuffering = buf);
+      }
+    });
+
     _playChannel(_currentChannel);
   }
 
   void _playChannel(Channel ch) {
-    setState(() => _currentChannel = ch);
+    setState(() {
+      _currentChannel = ch;
+      _errorText = null;
+      _isBuffering = true;
+    });
     _player.open(
       Media(
         ch.url,
         httpHeaders: const {
-          'User-Agent': 'VLC/3.0.18 LibVLC/3.0.18',
-          'Accept': '*/*',
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
         },
       ),
+      play: true,
     );
   }
 
@@ -211,12 +239,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
       backgroundColor: Colors.black,
       body: Stack(
         children: [
-          Center(
+          Positioned.fill(
             child: Video(
               controller: _controller,
               fit: _videoFit,
+              controls: NoVideoControls,
             ),
           ),
+          if (_isBuffering && _errorText == null)
+            const Center(
+              child: CircularProgressIndicator(color: Colors.white),
+            ),
+          if (_errorText != null)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.error_outline, color: Colors.redAccent, size: 48),
+                    const SizedBox(height: 12),
+                    Text(
+                      'Ошибка потока:\n$_errorText\n\nСсылка: ${_currentChannel.url}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white70, fontSize: 12),
+                    ),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: () => _playChannel(_currentChannel),
+                      child: const Text('Повторить'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (_isLocked)
             Positioned(
               top: 40,
@@ -257,7 +313,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         onPressed: () {
                           setState(() => _hwPlus = !_hwPlus);
                           ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(_hwPlus ? 'Декодер: HW+' : 'Декодер: SW')),
+                            SnackBar(content: Text(_hwPlus ? 'Декодер: HW+' : 'Декодер: SW (Программный)')),
                           );
                         },
                         child: Text(
@@ -368,34 +424,34 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           ),
                           IconButton(
                             icon: const Icon(Icons.skip_previous, color: Colors.white, size: 30),
-                            onPressed: () => _switchChannel(-1),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.pause, color: Colors.white, size: 34),
-                            onPressed: () => _player.playOrPause(),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.skip_next, color: Colors.white, size: 30),
-                            onPressed: () => _switchChannel(1),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.crop_free, color: Colors.white, size: 26),
-                            onPressed: () {
-                              setState(() {
-                                _videoFit = _videoFit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
-                              });
-                            },
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ],
-      ),
+onPressed: () => _switchChannel(-1),
+),
+IconButton(
+icon: const Icon(Icons.pause, color: Colors.white, size: 34),
+onPressed: () => _player.playOrPause(),
+),
+IconButton(
+icon: const Icon(Icons.skip_next, color: Colors.white, size: 30),
+onPressed: () => _switchChannel(1),
+),
+IconButton(
+icon: const Icon(Icons.crop_free, color: Colors.white, size: 26),
+onPressed: () {
+setState(() {
+_videoFit = _videoFit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
+});
+},
+),
+],
+),
+],
+),
+),
+),
+),
+],
+],
+),
 );
 }
 }
