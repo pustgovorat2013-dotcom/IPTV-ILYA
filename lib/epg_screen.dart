@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'models.dart';
@@ -15,14 +16,41 @@ class EpgProgram {
   });
 }
 
+class XmltvCache {
+  static String? cachedUrl;
+  static String? cachedXml;
+
+  static Future<String?> getXml(String url) async {
+    if (url.isEmpty) return null;
+    if (cachedUrl == url && cachedXml != null) return cachedXml;
+
+    final res = await http.get(
+      Uri.parse(url),
+      headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
+    );
+    if (res.statusCode != 200) return null;
+
+    List<int> bytes = res.bodyBytes;
+    if (url.toLowerCase().endsWith('.gz') ||
+        (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)) {
+      bytes = gzip.decode(bytes);
+    }
+    cachedUrl = url;
+    cachedXml = utf8.decode(bytes, allowMalformed: true);
+    return cachedXml;
+  }
+}
+
 class ChannelScheduleScreen extends StatefulWidget {
   final Channel channel;
+  final String xmltvUrl;
   final Function(Channel, DateTime, DateTime) onPlayArchive;
   final Function(Channel, DateTime, DateTime, String) onDownloadArchive;
 
   const ChannelScheduleScreen({
     super.key,
     required this.channel,
+    required this.xmltvUrl,
     required this.onPlayArchive,
     required this.onDownloadArchive,
   });
@@ -37,7 +65,9 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
   late List<DateTime> _days;
   int _tzOffsetHours = 0;
   String? _channelSlug;
+  String? _xmlChannelId;
   bool _isLoading = true;
+  String _epgSourceLabel = '';
   List<EpgProgram> _programs = [];
 
   final List<String> _weekdays = ['ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ', 'ВС'];
@@ -60,7 +90,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
     });
 
     _tzOffsetHours = _extractTimezoneOffset(widget.channel.name);
-    _initChannelAndLoad();
+    _initAndLoad();
   }
 
   int _extractTimezoneOffset(String name) {
@@ -74,37 +104,102 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
   String _cleanChannelName(String name) {
     return name
         .replaceAll(RegExp(r'\([^)]*\)'), '')
-        .replaceAll(RegExp(r'\b(HD|FHD|4K|SD|50fps)\b', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\b(HD|FHD|4K|SD|50fps|Orig)\b', caseSensitive: false), '')
         .trim()
         .toLowerCase();
   }
 
-  Future<void> _initChannelAndLoad() async {
-    setState(() => _isLoading = true);
-    try {
-      final cleanName = _cleanChannelName(widget.channel.name);
-      final res = await http.get(
-        Uri.parse('https://programma-peredach.com/'),
-        headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
-      );
-      if (res.statusCode == 200) {
-        final html = utf8.decode(res.bodyBytes, allowMalformed: true);
-        final linkMatches = RegExp(
-          r'href="(/[a-z0-9-]+/)"[^>]*>(?:<img[^>]*>)?\s*([^<]+)<',
-          caseSensitive: false,
-        ).allMatches(html);
+  DateTime? _parseXmltvDate(String raw) {
+    final m = RegExp(r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-]\d{4}))?').firstMatch(raw.trim());
+    if (m == null) return null;
+    final y = int.parse(m.group(1)!);
+    final mo = int.parse(m.group(2)!);
+    final d = int.parse(m.group(3)!);
+    final h = int.parse(m.group(4)!);
+    final mi = int.parse(m.group(5)!);
+    final s = int.parse(m.group(6)!);
 
-        for (final m in linkMatches) {
-          final slug = m.group(1) ?? '';
-          final title = (m.group(2) ?? '').trim().toLowerCase();
-          if (title.isNotEmpty &&
-              (title == cleanName || title.contains(cleanName) || cleanName.contains(title))) {
-            _channelSlug = slug;
-            break;
+    var utc = DateTime.utc(y, mo, d, h, mi, s);
+    final tz = m.group(7);
+    if (tz != null && tz.length == 5) {
+      final sign = tz.startsWith('-') ? -1 : 1;
+      final tzh = int.parse(tz.substring(1, 3));
+      final tzm = int.parse(tz.substring(3, 5));
+      utc = utc.subtract(Duration(hours: sign * tzh, minutes: sign * tzm));
+    }
+    return utc.toLocal();
+  }
+
+  Future<void> _initAndLoad() async {
+    setState(() => _isLoading = true);
+    final cleanName = _cleanChannelName(widget.channel.name);
+
+    if (widget.xmltvUrl.isNotEmpty) {
+      try {
+        final xml = await XmltvCache.getXml(widget.xmltvUrl);
+        if (xml != null) {
+          if (widget.channel.tvgId.isNotEmpty &&
+              xml.contains('id="${widget.channel.tvgId}"')) {
+            _xmlChannelId = widget.channel.tvgId;
+          } else {
+            final chMatches = RegExp(
+              r'<channel\s+id="([^"]+)"[\s\S]*?<display-name[^>]*>([^<]+)</display-name>',
+              caseSensitive: false,
+            ).allMatches(xml);
+
+            for (final m in chMatches) {
+              final id = m.group(1)!;
+              final dName = _cleanChannelName(m.group(2)!);
+              if (dName == cleanName || dName.contains(cleanName) || cleanName.contains(dName)) {
+                _xmlChannelId = id;
+                break;
+              }
+            }
           }
         }
+      } catch (_) {}
+    }
+
+    if (_xmlChannelId == null) {
+      final knownSlugs = <String, String>{
+        'первый канал': '/pervyj-kanal/',
+        'россия 1': '/rossija-1/',
+        'матч тв': '/match/',
+        'нтв': '/ntv/',
+        'пятый канал': '/pjatyj/',
+        'культура': '/kultura/',
+        'россия 24': '/rossija-24/',
+        'карусель': '/karusel/',
+        'отр': '/otr/',
+        'тв центр': '/tvc/',
+        'твц': '/tvc/',
+        'рен-тв': '/ren-tv/',
+        'рен тв': '/ren-tv/',
+        'спас': '/spas/',
+        'стс': '/sts/',
+        'домашний': '/domashnij/',
+        'тв-3': '/tv3/',
+        'тв3': '/tv3/',
+        'пятница': '/pjatnica/',
+        'звезда': '/zvezda/',
+        'мир': '/mir/',
+        'тнт': '/tnt/',
+        'муз-тв': '/muz-tv/',
+        'че': '/che/',
+        'ю': '/ju/',
+        'суббота': '/super/',
+        'тнт4': '/tnt4/',
+        '2х2': '/2x2/',
+        'солнце': '/solnce/',
+      };
+
+      for (final entry in knownSlugs.entries) {
+        if (cleanName == entry.key || cleanName.startsWith(entry.key)) {
+          _channelSlug = entry.value;
+          break;
+        }
       }
-    } catch (_) {}
+    }
 
     await _loadProgramsForDay(_days[_tabController.index]);
   }
@@ -115,7 +210,37 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
     });
 
     final List<EpgProgram> parsed = [];
-    if (_channelSlug != null) {
+    final dayStart = DateTime(day.year, day.month, day.day, 0, 0);
+    final dayEnd = dayStart.add(const Duration(days: 1));
+
+    if (_xmlChannelId != null && XmltvCache.cachedXml != null) {
+      _epgSourceLabel = 'XMLTV';
+      final escapedId = RegExp.escape(_xmlChannelId!);
+      final progMatches = RegExp(
+        '<programme[^>]*start="([^"]+)"[^>]*stop="([^"]+)"[^>]*channel="$escapedId"[^>]*>[\\s\\S]*?<title[^>]*>([^<]+)</title>',
+        caseSensitive: false,
+      ).allMatches(XmltvCache.cachedXml!);
+
+      for (final m in progMatches) {
+        final st = _parseXmltvDate(m.group(1)!);
+        final en = _parseXmltvDate(m.group(2)!);
+        final title = m.group(3)!.trim();
+        if (st != null && en != null) {
+          final shiftedStart = st.add(Duration(hours: _tzOffsetHours));
+          final shiftedEnd = en.add(Duration(hours: _tzOffsetHours));
+          if (shiftedEnd.isAfter(dayStart) && shiftedStart.isBefore(dayEnd)) {
+            parsed.add(EpgProgram(
+              start: shiftedStart,
+              end: shiftedEnd,
+              title: title,
+            ));
+          }
+        }
+      }
+    }
+
+    if (parsed.isEmpty && _channelSlug != null) {
+      _epgSourceLabel = 'programma-peredach.com';
       try {
         final dateStr =
             '${day.year}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
@@ -128,14 +253,17 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
         if (res.statusCode == 200) {
           final html = utf8.decode(res.bodyBytes, allowMalformed: true);
           final items = RegExp(
-            r'>(\d{2}:\d{2})<[\s\S]{1,400}?>([^<]{3,120})<',
+            r'>(\d{2}:\d{2})<[\s\S]{1,400}?>([^<]{3,140})<',
           ).allMatches(html);
 
           final rawList = <Map<String, dynamic>>[];
           for (final m in items) {
             final timePart = m.group(1)!;
             final titlePart = m.group(2)!.trim();
-            if (titlePart.startsWith('http') || titlePart.contains('{')) continue;
+            if (titlePart.startsWith('http') ||
+                titlePart.contains('{') ||
+                titlePart == 'Меню' ||
+                titlePart == 'Сейчас') continue;
 
             final parts = timePart.split(':');
             final h = int.parse(parts[0]);
@@ -146,7 +274,6 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
               dt = dt.add(const Duration(days: 1));
             }
             dt = dt.add(Duration(hours: _tzOffsetHours));
-
             rawList.add({'start': dt, 'title': titlePart});
           }
 
@@ -166,6 +293,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
     }
 
     if (parsed.isEmpty) {
+      _epgSourceLabel = 'Почасовой архив';
       for (int i = 0; i < 24; i++) {
         final h = (6 + i) % 24;
         final slotDate = h < 6 ? day.add(const Duration(days: 1)) : day;
@@ -173,7 +301,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
         parsed.add(EpgProgram(
           start: start,
           end: start.add(const Duration(hours: 1)),
-          title: 'Нет данных',
+          title: 'Архив за ${h.toString().padLeft(2, '0')}:00',
         ));
       }
     }
@@ -212,7 +340,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
           children: [
             Text(widget.channel.name, style: const TextStyle(fontSize: 18)),
             Text(
-              'Телепрограмма • Часовой пояс: $tzLabel',
+              '$_epgSourceLabel • Пояс: $tzLabel',
               style: const TextStyle(fontSize: 12, color: Colors.grey),
             ),
           ],
@@ -273,7 +401,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen>
                                   widget.channel,
                                   prog.start,
                                   prog.end,
-                                  '${prog.title} ($timeStr)',
+                                  prog.title,
                                 );
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(content: Text('Загрузка «${prog.title}» запущена')),
