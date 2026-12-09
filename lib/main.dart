@@ -181,7 +181,13 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-        Future<List<String>> _buildCandidateArchiveUrls(Channel ch, DateTime start, DateTime end) async {
+
+  Future<List<String>> _buildCandidateArchiveUrls(
+    Channel ch,
+    DateTime start,
+    DateTime end, {
+    bool continuousStream = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     final key = ch.name;
     final mode = prefs.getString('arch_mode_$key') ?? 'Из плейлиста';
@@ -189,8 +195,10 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
 
     final utcStart = start.toUtc().millisecondsSinceEpoch ~/ 1000;
     final utcEnd = end.toUtc().millisecondsSinceEpoch ~/ 1000;
-    final duration = end.difference(start).inSeconds;
     final nowUtc = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    final duration = continuousStream
+        ? (nowUtc - utcStart).clamp(60, 7 * 86400)
+        : end.difference(start).inSeconds;
     final offset = (nowUtc - utcStart).clamp(60, 7 * 86400);
 
     String applyVars(String tpl) {
@@ -201,68 +209,101 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           .replaceAll('{timestamp}', '$utcStart')
           .replaceAll('{utc}', '$utcStart')
           .replaceAll('\${start}', '$utcStart')
-          .replaceAll('{utcend}', '$utcEnd')
-          .replaceAll('\${end}', '$utcEnd')
+          .replaceAll('{utcend}', continuousStream ? '$nowUtc' : '$utcEnd')
+          .replaceAll('\${end}', continuousStream ? '$nowUtc' : '$utcEnd')
           .replaceAll('{duration}', '$duration')
           .replaceAll('\${duration}', '$duration')
           .replaceAll('{lutc}', '$nowUtc');
     }
 
+    String resolveTemplate(String tpl) {
+      final applied = applyVars(tpl);
+      if (applied.startsWith('http')) {
+        return applied;
+      } else if (applied.startsWith('?') || applied.startsWith('&')) {
+        final clean = applied.substring(1);
+        final sep = ch.url.contains('?') ? '&' : '?';
+        return '${ch.url}$sep$clean';
+      } else {
+        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
+        return '$base$applied';
+      }
+    }
+
     final candidates = <String>[];
 
     if (customTpl.isNotEmpty) {
-      final applied = applyVars(customTpl);
-      if (applied.startsWith('http')) {
-        candidates.add(applied);
-      } else if (applied.startsWith('?') || applied.startsWith('&')) {
-        final clean = applied.substring(1);
-        final sep = ch.url.contains('?') ? '&' : '?';
-        candidates.add('${ch.url}$sep$clean');
-      } else {
-        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
-        candidates.add('$base$applied');
-      }
+      candidates.add(resolveTemplate(customTpl));
     }
 
     if (ch.catchupSource.isNotEmpty) {
-      final applied = applyVars(ch.catchupSource);
-      if (applied.startsWith('http')) {
-        candidates.add(applied);
-      } else if (applied.startsWith('?') || applied.startsWith('&')) {
-        final clean = applied.substring(1);
-        final sep = ch.url.contains('?') ? '&' : '?';
-        candidates.add('${ch.url}$sep$clean');
-      } else {
-        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
-        candidates.add('$base$applied');
-      }
+      candidates.add(resolveTemplate(ch.catchupSource));
     }
 
     final sep = ch.url.contains('?') ? '&' : '?';
+    final flussonicTarget = continuousStream
+        ? 'archive-$utcStart-now.m3u8'
+        : 'archive-$utcStart-$duration.m3u8';
+
     if (mode == 'Flussonic' && ch.url.contains('index.m3u8')) {
-      candidates.insert(0, ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
+      candidates.insert(0, ch.url.replaceAll('index.m3u8', flussonicTarget));
     } else if (mode == 'Timeshift (shift)') {
       candidates.insert(0, '${ch.url}${sep}timeshift=$utcStart');
     }
 
-    candidates.add('${ch.url}${sep}offset=-$offset&utcstart=$utcStart');
     if (ch.url.contains('index.m3u8')) {
-      candidates.add(ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
+      candidates.add(ch.url.replaceAll('index.m3u8', flussonicTarget));
+      if (continuousStream) {
+        candidates.add(ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
+      }
     }
+    candidates.add('${ch.url}${sep}utc=$utcStart&lutc=$nowUtc');
     candidates.add('${ch.url}${sep}utc=$utcStart&lutc=$nowUtc&duration=$duration');
+    candidates.add('${ch.url}${sep}timeshift=$utcStart');
+    candidates.add('${ch.url}${sep}offset=-$offset&utcstart=$utcStart');
 
     return candidates.toSet().toList();
   }
 
+  Future<String?> _pickWorkingStreamUrl(List<String> candidates, String ua) async {
+    final headers = {
+      'User-Agent': ua.isNotEmpty
+          ? ua
+          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36',
+    };
+    for (final url in candidates) {
+      try {
+        final res = await http
+            .get(Uri.parse(url), headers: headers)
+            .timeout(const Duration(seconds: 4));
+        if (res.statusCode == 200) {
+          final body = utf8.decode(res.bodyBytes, allowMalformed: true);
+          if (body.contains('#EXTM3U') || res.bodyBytes.isNotEmpty) {
+            return url;
+          }
+        }
+      } catch (_) {}
+    }
+    return candidates.isNotEmpty ? candidates.first : null;
+  }
+
   Future<void> _playArchiveStream(Channel ch, DateTime start, DateTime end, String progTitle) async {
-    final urls = await _buildCandidateArchiveUrls(ch, start, end);
-    if (!mounted) return;
+    final urls = await _buildCandidateArchiveUrls(
+      ch,
+      start,
+      end,
+      continuousStream: true,
+    );
+    final workingUrl = await _pickWorkingStreamUrl(urls, ch.userAgent);
+    if (!mounted || workingUrl == null) return;
+
     final archiveCh = Channel(
       name: '$progTitle • ${ch.name}',
-      url: urls.first,
+      url: workingUrl,
       logo: ch.logo,
       group: ch.group,
       userAgent: ch.userAgent,
+      catchupSource: ch.catchupSource,
     );
     Navigator.push(
       context,
@@ -276,7 +317,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-        Future<List<Uri>> _resolveSegments(String m3u8Url, String ua) async {
+
+  Future<List<Uri>> _resolveSegments(String m3u8Url, String ua) async {
     final headers = {
       'User-Agent': ua.isNotEmpty
           ? ua
@@ -386,365 +428,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
 
         cursor = cursor.add(const Duration(seconds: 50));
       }
-          
 
-await sink.flush();
-      await sink.close();
-
-      if (totalBytes < 10000) {
-        if (await tempTsFile.exists()) await tempTsFile.delete();
-        if (mounted) {
-          setState(() {
-            task.isDownloading = false;
-            task.status = 'Не удалось скачать архив за выбранное время';
-          });
-        }
-        return;
-      }
-
-      if (mounted) {
-        setState(() => task.status = 'Упаковка в MP4 для Галереи...');
-      }
-
-      final session = await FFmpegKit.execute(
-        '-y -i "${tempTsFile.path}" -c copy -bsf:a aac_adtstoasc "${finalMp4File.path}"',
-      );
-      final rc = await session.getReturnCode();
-
-      if (ReturnCode.isSuccess(rc) && await finalMp4File.exists()) {
-        if (await tempTsFile.exists()) await tempTsFile.delete();
-      } else {
-        if (await tempTsFile.exists()) {
-          await tempTsFile.rename(finalMp4File.path);
-        }
-      }
-
-      try {
-        await Process.run('am', [
-          'broadcast',
-          '-a',
-          'android.intent.action.MEDIA_SCANNER_SCAN_FILE',
-          '-d',
-          'file://${finalMp4File.path}'
-        ]);
-      } catch (_) {}
-
-      if (mounted) {
-        setState(() {
-          task.isDownloading = false;
-          task.savedFilePath = finalMp4File.path;
-          final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-          task.status = '$mb МБ • Готово ($_saveFolder)';
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          task.isDownloading = false;
-          task.status = 'Ошибка: $e';
-        });
-      }
-    }
-}
-class HomePagerScreen extends StatefulWidget {
-  final bool isDark;
-  final ValueChanged<bool> onThemeChanged;
-
-  const HomePagerScreen({
-    super.key,
-    required this.isDark,
-    required this.onThemeChanged,
-  });
-
-  @override
-  State<HomePagerScreen> createState() => _HomePagerScreenState();
-}
-
-class _HomePagerScreenState extends State<HomePagerScreen> {
-  int _currentIndex = 0;
-  final PageController _pageController = PageController();
-
-  List<PlaylistSource> _playlists = [];
-  String? _activePlaylistId;
-  List<Channel> _channels = [];
-  String _searchQuery = '';
-  String _xmltvUrl = '';
-  String _saveFolder = '/storage/emulated/0/Download';
-  final List<DownloadTask> _downloads = [];
-
-  @override
-  void initState() {
-    super.initState();
-    _loadSavedData();
-  }
-
-  Future<void> _loadSavedData() async {
-    final prefs = await SharedPreferences.getInstance();
-    setState(() {
-      _xmltvUrl = prefs.getString('xmltvUrl') ?? '';
-      _saveFolder = prefs.getString('saveFolder') ?? '/storage/emulated/0/Download';
-    });
-    final rawPlaylists = prefs.getString('playlists');
-    if (rawPlaylists != null) {
-      final list = (jsonDecode(rawPlaylists) as List)
-          .map((e) => PlaylistSource.fromJson(e))
-          .toList();
-      setState(() => _playlists = list);
-    }
-    final activeId = prefs.getString('activePlaylistId');
-    if (activeId != null && _playlists.any((p) => p.id == activeId)) {
-      final target = _playlists.firstWhere((p) => p.id == activeId);
-      _activatePlaylist(target);
-    }
-  }
-
-  Future<void> _savePlaylists() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-      'playlists',
-      jsonEncode(_playlists.map((e) => e.toJson()).toList()),
-    );
-    if (_activePlaylistId != null) {
-      await prefs.setString('activePlaylistId', _activePlaylistId!);
-    }
-  }
-
-  Future<void> _activatePlaylist(PlaylistSource source) async {
-    try {
-      String content = '';
-      if (source.isUrl) {
-        final res = await http.get(Uri.parse(source.sourcePath));
-        content = utf8.decode(res.bodyBytes);
-      } else {
-        content = await File(source.sourcePath).readAsString();
-      }
-      final parsed = M3uParser.parseWithMeta(content);
-      setState(() {
-        _activePlaylistId = source.id;
-        _channels = parsed.channels;
-        if (parsed.xmltvUrl != null && parsed.xmltvUrl!.isNotEmpty) {
-          _xmltvUrl = parsed.xmltvUrl!;
-        }
-      });
-      final prefs = await SharedPreferences.getInstance();
-      if (_xmltvUrl.isNotEmpty) {
-        await prefs.setString('xmltvUrl', _xmltvUrl);
-      }
-      await _savePlaylists();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Ошибка загрузки плейлиста: $e')),
-        );
-      }
-    }
-  }
-    Future<List<String>> _buildCandidateArchiveUrls(Channel ch, DateTime start, DateTime end) async {
-    final prefs = await SharedPreferences.getInstance();
-    final key = ch.name;
-    final mode = prefs.getString('arch_mode_$key') ?? 'Из плейлиста';
-    final customTpl = prefs.getString('arch_tpl_$key') ?? '';
-
-    final utcStart = start.toUtc().millisecondsSinceEpoch ~/ 1000;
-    final utcEnd = end.toUtc().millisecondsSinceEpoch ~/ 1000;
-    final duration = end.difference(start).inSeconds;
-    final nowUtc = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
-    final offset = (nowUtc - utcStart).clamp(60, 7 * 86400);
-
-    String applyVars(String tpl) {
-      return tpl
-          .replaceAll('\${offset}', '$offset')
-          .replaceAll('{offset}', '$offset')
-          .replaceAll('\${timestamp}', '$utcStart')
-          .replaceAll('{timestamp}', '$utcStart')
-          .replaceAll('{utc}', '$utcStart')
-          .replaceAll('\${start}', '$utcStart')
-          .replaceAll('{utcend}', '$utcEnd')
-          .replaceAll('\${end}', '$utcEnd')
-          .replaceAll('{duration}', '$duration')
-          .replaceAll('\${duration}', '$duration')
-          .replaceAll('{lutc}', '$nowUtc');
-    }
-
-    final candidates = <String>[];
-
-    if (customTpl.isNotEmpty) {
-      final applied = applyVars(customTpl);
-      if (applied.startsWith('http')) {
-        candidates.add(applied);
-      } else if (applied.startsWith('?') || applied.startsWith('&')) {
-        final clean = applied.substring(1);
-        final sep = ch.url.contains('?') ? '&' : '?';
-        candidates.add('${ch.url}$sep$clean');
-      } else {
-        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
-        candidates.add('$base$applied');
-      }
-    }
-
-    if (ch.catchupSource.isNotEmpty) {
-      final applied = applyVars(ch.catchupSource);
-      if (applied.startsWith('http')) {
-        candidates.add(applied);
-      } else if (applied.startsWith('?') || applied.startsWith('&')) {
-        final clean = applied.substring(1);
-        final sep = ch.url.contains('?') ? '&' : '?';
-        candidates.add('${ch.url}$sep$clean');
-      } else {
-        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
-        candidates.add('$base$applied');
-      }
-    }
-
-    final sep = ch.url.contains('?') ? '&' : '?';
-    if (mode == 'Flussonic' && ch.url.contains('index.m3u8')) {
-      candidates.insert(0, ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
-    } else if (mode == 'Timeshift (shift)') {
-      candidates.insert(0, '${ch.url}${sep}timeshift=$utcStart');
-    }
-
-    candidates.add('${ch.url}${sep}offset=-$offset&utcstart=$utcStart');
-    if (ch.url.contains('index.m3u8')) {
-      candidates.add(ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
-    }
-    candidates.add('${ch.url}${sep}utc=$utcStart&lutc=$nowUtc&duration=$duration');
-
-    return candidates.toSet().toList();
-  }
-
-  Future<void> _playArchiveStream(Channel ch, DateTime start, DateTime end, String progTitle) async {
-    final urls = await _buildCandidateArchiveUrls(ch, start, end);
-    if (!mounted) return;
-    final archiveCh = Channel(
-      name: '$progTitle • ${ch.name}',
-      url: urls.first,
-      logo: ch.logo,
-      group: ch.group,
-      userAgent: ch.userAgent,
-    );
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PlayerScreen(
-          channel: archiveCh,
-          allChannels: _channels,
-          onStartArchiveDownload: _startRealArchiveDownload,
-          onFavoriteToggled: () => setState(() {}),
-        ),
-      ),
-    );
-  }
-    Future<List<Uri>> _resolveSegments(String m3u8Url, String ua) async {
-    final headers = {
-      'User-Agent': ua.isNotEmpty
-          ? ua
-          : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/112.0.0.0 Safari/537.36',
-    };
-    final res = await http.get(Uri.parse(m3u8Url), headers: headers);
-    if (res.statusCode != 200) return [];
-    final body = utf8.decode(res.bodyBytes, allowMalformed: true);
-    final baseUri = Uri.parse(m3u8Url);
-    final lines = const LineSplitter().convert(body);
-
-    final segments = <Uri>[];
-    String? nestedPlaylist;
-    for (final raw in lines) {
-      final line = raw.trim();
-      if (line.isEmpty || line.startsWith('#')) continue;
-      final resolved = baseUri.resolve(line);
-      if (line.contains('.m3u8')) {
-        nestedPlaylist = resolved.toString();
-      } else {
-        segments.add(resolved);
-      }
-    }
-    if (segments.isEmpty && nestedPlaylist != null) {
-      return _resolveSegments(nestedPlaylist, ua);
-    }
-    return segments;
-  }
-
-  Future<void> _startRealArchiveDownload(
-    Channel ch,
-    DateTime start,
-    DateTime end,
-    String title,
-  ) async {
-    final task = DownloadTask(
-      title: title,
-      channelName: ch.name,
-      intervalText:
-          '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')} ${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')} - ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}',
-      status: 'Подготовка загрузки архива...',
-    );
-
-    setState(() => _downloads.insert(0, task));
-
-    try {
-      final totalSeconds = end.difference(start).inSeconds.clamp(60, 14400);
-      final dir = Directory(_saveFolder);
-      if (!await dir.exists()) {
-        await dir.create(recursive: true);
-      }
-
-      final safeName = title.replaceAll(RegExp(r'[^\w\sа-яА-ЯёЁ-]'), '_');
-      final baseName =
-          '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')}_${start.hour.toString().padLeft(2, '0')}-${start.minute.toString().padLeft(2, '0')}_$safeName';
-      final tempTsFile = File('${dir.path}/$baseName.temp.ts');
-      final finalMp4File = File('${dir.path}/$baseName.mp4');
-
-      final sink = tempTsFile.openWrite();
-      final downloadedSegmentNames = <String>{};
-      int totalBytes = 0;
-      int collectedSeconds = 0;
-
-      DateTime cursor = start;
-      while (cursor.isBefore(end) && task.isDownloading) {
-        final stepEnd = cursor.add(const Duration(seconds: 60)).isBefore(end)
-            ? cursor.add(const Duration(seconds: 60))
-            : end;
-
-        final candidates = await _buildCandidateArchiveUrls(ch, cursor, stepEnd);
-        List<Uri> stepSegments = [];
-
-        for (final url in candidates) {
-          final segs = await _resolveSegments(url, ch.userAgent);
-          if (segs.isNotEmpty) {
-            stepSegments = segs;
-            break;
-          }
-        }
-
-        if (stepSegments.isEmpty) {
-          cursor = cursor.add(const Duration(seconds: 60));
-          continue;
-        }
-
-        for (final segUri in stepSegments) {
-          if (!task.isDownloading) break;
-          final segKey = segUri.pathSegments.isNotEmpty ? segUri.pathSegments.last : segUri.toString();
-          if (downloadedSegmentNames.contains(segKey)) continue;
-          downloadedSegmentNames.add(segKey);
-
-          final segRes = await http.get(segUri);
-          if (segRes.statusCode == 200) {
-            sink.add(segRes.bodyBytes);
-            totalBytes += segRes.bodyBytes.length;
-            collectedSeconds += 5;
-
-            if (mounted) {
-              setState(() {
-                final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-                final pct = ((collectedSeconds / totalSeconds) * 100).clamp(0, 99).toInt();
-                task.status = 'Скачано: $mb МБ (~$pct%)';
-              });
-            }
-          }
-        }
-
-        cursor = cursor.add(const Duration(seconds: 50));
-      }
-            await sink.flush();
+      await sink.flush();
       await sink.close();
 
       if (totalBytes < 10000) {
@@ -802,7 +487,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-    void _showAddPlaylistDialog() {
+
+  void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
 
@@ -943,7 +629,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-    void _showDownloadActions(DownloadTask item) {
+
+  void _showDownloadActions(DownloadTask item) {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -1050,8 +737,9 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
         ),
       ),
     );
-    }
-    void _showPlaylistActions(PlaylistSource pl) {
+  }
+
+  void _showPlaylistActions(PlaylistSource pl) {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -1157,7 +845,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-    Widget _buildChannelsListTab({required bool onlyFavorites}) {
+
+  Widget _buildChannelsListTab({required bool onlyFavorites}) {
     final filtered = _channels.where((c) {
       final matchesSearch = c.name.toLowerCase().contains(_searchQuery.toLowerCase());
       if (onlyFavorites) return matchesSearch && c.isFavorite;
@@ -1207,7 +896,11 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                     ),
                     clipBehavior: Clip.antiAlias,
                     child: ch.logo.isNotEmpty
-                        ? Image.network(ch.logo, fit: BoxFit.contain, errorBuilder: (c, e, s) => const Icon(Icons.live_tv, color: Colors.black))
+                        ? Image.network(
+                            ch.logo,
+                            fit: BoxFit.contain,
+                            errorBuilder: (c, e, s) => const Icon(Icons.live_tv, color: Colors.black),
+                          )
                         : const Icon(Icons.live_tv, color: Colors.black),
                   ),
                   title: Text(ch.name, style: const TextStyle(fontWeight: FontWeight.w500)),
