@@ -6,6 +6,8 @@ class Channel {
   final String logo;
   final String group;
   final String catchupDays;
+  final String catchupSource;
+  final String tvgId;
   bool isFavorite;
 
   Channel({
@@ -14,6 +16,8 @@ class Channel {
     this.logo = '',
     this.group = 'Общие',
     this.catchupDays = '0',
+    this.catchupSource = '',
+    this.tvgId = '',
     this.isFavorite = false,
   });
 
@@ -23,6 +27,8 @@ class Channel {
         'logo': logo,
         'group': group,
         'catchupDays': catchupDays,
+        'catchupSource': catchupSource,
+        'tvgId': tvgId,
         'isFavorite': isFavorite,
       };
 
@@ -32,6 +38,8 @@ class Channel {
         logo: json['logo'] ?? '',
         group: json['group'] ?? 'Общие',
         catchupDays: json['catchupDays'] ?? '0',
+        catchupSource: json['catchupSource'] ?? '',
+        tvgId: json['tvgId'] ?? '',
         isFavorite: json['isFavorite'] ?? false,
       );
 }
@@ -64,31 +72,52 @@ class PlaylistSource {
       );
 }
 
+class ParsedPlaylistResult {
+  final List<Channel> channels;
+  final String? xmltvUrl;
+
+  ParsedPlaylistResult({required this.channels, this.xmltvUrl});
+}
+
 class M3uParser {
-  static List<Channel> parse(String content) {
+  static ParsedPlaylistResult parseWithMeta(String content) {
     final List<Channel> channels = [];
     final lines = const LineSplitter().convert(content);
 
+    String? xmltvUrl;
     String currentName = '';
     String currentLogo = '';
     String currentGroup = 'Общие';
     String catchupDays = '0';
+    String catchupSource = '';
+    String tvgId = '';
 
     for (var rawLine in lines) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
 
-      if (line.startsWith('#EXTINF:')) {
+      if (line.startsWith('#EXTM3U')) {
+        final epgMatch = RegExp(r'(?:url-tvg|x-tvg-url)="([^"]*)"').firstMatch(line);
+        if (epgMatch != null && (epgMatch.group(1)?.isNotEmpty ?? false)) {
+          xmltvUrl = epgMatch.group(1);
+        }
+      } else if (line.startsWith('#EXTINF:')) {
         final logoMatch = RegExp(r'tvg-logo="([^"]*)"').firstMatch(line);
         currentLogo = logoMatch?.group(1) ?? '';
+
+        final idMatch = RegExp(r'tvg-id="([^"]*)"').firstMatch(line);
+        tvgId = idMatch?.group(1) ?? '';
 
         final groupMatch = RegExp(r'group-title="([^"]*)"').firstMatch(line);
         currentGroup = (groupMatch?.group(1)?.isNotEmpty ?? false)
             ? groupMatch!.group(1)!
             : 'Общие';
 
-        final catchupMatch = RegExp(r'catchup-days="([^"]*)"').firstMatch(line);
+        final catchupMatch = RegExp(r'(?:catchup-days|tvg-rec)="([^"]*)"').firstMatch(line);
         catchupDays = catchupMatch?.group(1) ?? '0';
+
+        final sourceMatch = RegExp(r'catchup-source="([^"]*)"').firstMatch(line);
+        catchupSource = sourceMatch?.group(1) ?? '';
 
         final commaIndex = line.lastIndexOf(',');
         if (commaIndex != -1 && commaIndex < line.length - 1) {
@@ -104,14 +133,18 @@ class M3uParser {
             logo: currentLogo,
             group: currentGroup,
             catchupDays: catchupDays,
+            catchupSource: catchupSource,
+            tvgId: tvgId,
           ));
           currentName = '';
           currentLogo = '';
           currentGroup = 'Общие';
           catchupDays = '0';
+          catchupSource = '';
+          tvgId = '';
         }
       }
     }
-    return channels;
+    return ParsedPlaylistResult(channels: channels, xmltvUrl: xmltvUrl);
   }
 }
