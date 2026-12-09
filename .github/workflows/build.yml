@@ -15,11 +15,12 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - name: Init Android files
+      - name: Init Android and Permissions
         run: |
           flutter create --platforms=android .
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/g' android/app/build.gradle.kts || true
           sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/g' android/app/build.gradle || true
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"\/>\n    <application android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
       - name: Get packages and Build APK
         run: |
           flutter pub get
@@ -29,4 +30,3 @@ jobs:
         with:
           name: TeleAtlas-IPTV-APK
           path: build/app/outputs/flutter-apk/app-release.apk
-          
