@@ -1,3 +1,81 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'models.dart';
+
+class EpgProgram {
+  final DateTime start;
+  final DateTime end;
+  final String title;
+
+  EpgProgram({
+    required this.start,
+    required this.end,
+    required this.title,
+  });
+}
+
+class XmltvCache {
+  static String? cachedSource;
+  static String? cachedXml;
+
+  static Future<String?> getXml(String customUrl) async {
+    final sources = <String>[
+      if (customUrl.isNotEmpty) customUrl,
+      'https://iptvx.one',
+      'https://it999.ru',
+      'https://teleguide.info',
+    ];
+
+    for (final url in sources) {
+      if (cachedSource == url && cachedXml != null) return cachedXml;
+      try {
+        final res = await http.get(
+          Uri.parse(url),
+          headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
+        ).timeout(const Duration(seconds: 15));
+
+        if (res.statusCode == 200 && res.bodyBytes.length > 1000) {
+          List<int> bytes = res.bodyBytes;
+          if (url.toLowerCase().endsWith('.gz') ||
+              (bytes.length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)) {
+            bytes = gzip.decode(bytes);
+          }
+          final decoded = utf8.decode(bytes, allowMalformed: true);
+          if (decoded.contains('<programme')) {
+            cachedSource = url;
+            cachedXml = decoded;
+            return cachedXml;
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+}
+
+class ChannelScheduleScreen extends StatefulWidget {
+  final Channel channel;
+  final String xmltvUrl;
+  final VoidCallback onPlayLive;
+  final Function(Channel, DateTime, DateTime, String) onPlayArchive;
+  final Function(Channel, DateTime, DateTime, String) onDownloadArchive;
+
+  const ChannelScheduleScreen({
+    super.key,
+    required this.channel,
+    required this.xmltvUrl,
+    required this.onPlayLive,
+    required this.onPlayArchive,
+    required this.onDownloadArchive,
+  });
+
+  @override
+  State<ChannelScheduleScreen> createState() => _ChannelScheduleScreenState();
+}
+
 class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
   late List<DateTime> _days;
   int _selectedDayIdx = 6;
@@ -16,8 +94,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
     'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
   ];
-
-  @override
+    @override
   void initState() {
     super.initState();
     final now = DateTime.now();
@@ -76,7 +153,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     }
     return utc.toLocal();
   }
-    Future<void> _initAndLoad() async {
+
+  Future<void> _initAndLoad() async {
     setState(() => _isLoading = true);
     final cleanName = _cleanChannelName(widget.channel.name);
 
@@ -146,8 +224,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
 
     await _loadProgramsForDay(_days[_selectedDayIdx]);
   }
-
-  Future<void> _loadProgramsForDay(DateTime day) async {
+    Future<void> _loadProgramsForDay(DateTime day) async {
     setState(() {
       _isLoading = true;
       _programs = [];
@@ -241,7 +318,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       });
     }
   }
-    void _showChannelSettingsSheet() {
+
+  void _showChannelSettingsSheet() {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -274,8 +352,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       ),
     );
   }
-
-  void _showEpgShiftDialog() {
+    void _showEpgShiftDialog() {
     final ctrl = TextEditingController(text: '$_tzOffsetMinutes');
     showDialog(
       context: context,
@@ -454,8 +531,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     final m = _months[d.month - 1];
     return '$wd, ${d.day} $m';
   }
-
-  @override
+    @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
     final currentDay = _days[_selectedDayIdx];
@@ -622,19 +698,19 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                           onTap: () {
                             if (isPast) {
                               widget.onPlayArchive(widget.channel, prog.start, prog.end, prog.title);
-} else {
-ScaffoldMessenger.of(context).showSnackBar(
-const SnackBar(content: Text('Передача ещё не началась')),
-);
-}
-},
-),
-);
-},
-),
-),
-],
-),
-);
-}
+                            } else {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('Передача ещё не началась')),
+                              );
+                            }
+                          },
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
 }
