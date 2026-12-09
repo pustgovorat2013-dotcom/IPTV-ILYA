@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -84,7 +86,6 @@ class DownloadTask {
     this.savedFilePath,
   });
 }
-
 class HomePagerScreen extends StatefulWidget {
   final bool isDark;
   final ValueChanged<bool> onThemeChanged;
@@ -108,6 +109,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
   List<Channel> _channels = [];
   String _searchQuery = '';
   String _xmltvUrl = '';
+  String _saveFolder = '/storage/emulated/0/Download';
   final List<DownloadTask> _downloads = [];
 
   @override
@@ -120,6 +122,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
       _xmltvUrl = prefs.getString('xmltvUrl') ?? '';
+      _saveFolder = prefs.getString('saveFolder') ?? '/storage/emulated/0/Download';
     });
     final rawPlaylists = prefs.getString('playlists');
     if (rawPlaylists != null) {
@@ -176,8 +179,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-
-  List<String> _buildCandidateArchiveUrls(Channel ch, DateTime start, DateTime end) {
+    List<String> _buildCandidateArchiveUrls(Channel ch, DateTime start, DateTime end) {
     final utcStart = start.toUtc().millisecondsSinceEpoch ~/ 1000;
     final utcEnd = end.toUtc().millisecondsSinceEpoch ~/ 1000;
     final duration = end.difference(start).inSeconds;
@@ -203,6 +205,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     if (ch.url.contains('index.m3u8')) {
       candidates.add(ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
       candidates.add(ch.url.replaceAll('index.m3u8', 'timeshift_abs-$utcStart.m3u8'));
+      candidates.add(ch.url.replaceAll('index.m3u8', 'video-$utcStart-$duration.m3u8'));
     }
 
     final sep = ch.url.contains('?') ? '&' : '?';
@@ -226,6 +229,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           channel: archiveCh,
           allChannels: _channels,
           onStartArchiveDownload: _startRealArchiveDownload,
+          onFavoriteToggled: () => setState(() {}),
         ),
       ),
     );
@@ -258,8 +262,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     }
     return segments;
   }
-
-  Future<void> _startRealArchiveDownload(
+    Future<void> _startRealArchiveDownload(
     Channel ch,
     DateTime start,
     DateTime end,
@@ -290,21 +293,22 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       if (bestSegments.length <= 5) {
         setState(() {
           task.isDownloading = false;
-          task.status = 'Архив за это время не найден (сервер отдал только прямой эфир)';
+          task.status = 'Архив не найден (сервер отдал только эфир)';
         });
         return;
       }
 
-      final dir = Directory('/storage/emulated/0/Movies/TeleAtlas');
+      final dir = Directory(_saveFolder);
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
 
       final safeName = title.replaceAll(RegExp(r'[^\w\sа-яА-ЯёЁ-]'), '_');
-      final fileName = '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')}_${start.hour.toString().padLeft(2, '0')}-${start.minute.toString().padLeft(2, '0')}_$safeName.mp4';
-      final outFile = File('${dir.path}/$fileName');
+      final baseName = '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')}_${start.hour.toString().padLeft(2, '0')}-${start.minute.toString().padLeft(2, '0')}_$safeName';
+      final tempTsFile = File('${dir.path}/$baseName.temp.ts');
+      final finalMp4File = File('${dir.path}/$baseName.mp4');
 
-      final sink = outFile.openWrite();
+      final sink = tempTsFile.openWrite();
       int totalBytes = 0;
 
       for (int i = 0; i < bestSegments.length; i++) {
@@ -316,7 +320,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           if (mounted && i % 3 == 0) {
             setState(() {
               final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-                            task.status = 'Скачано: $mb МБ (${i + 1}/${bestSegments.length})';
+              task.status = 'Загрузка: $mb МБ (${i + 1}/${bestSegments.length})';
             });
           }
         }
@@ -325,22 +329,40 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       await sink.flush();
       await sink.close();
 
+      if (mounted) {
+        setState(() => task.status = 'Сборка настоящего MP4 для Галереи...');
+      }
+
+      final session = await FFmpegKit.execute(
+        '-y -i "${tempTsFile.path}" -c copy -bsf:a aac_adtstoasc "${finalMp4File.path}"',
+      );
+      final rc = await session.getReturnCode();
+
+      File outputToRegister = finalMp4File;
+      if (ReturnCode.isSuccess(rc) && await finalMp4File.exists()) {
+        if (await tempTsFile.exists()) await tempTsFile.delete();
+      } else {
+        if (await tempTsFile.exists()) {
+          await tempTsFile.rename(finalMp4File.path);
+        }
+      }
+
       try {
         await Process.run('am', [
           'broadcast',
           '-a',
           'android.intent.action.MEDIA_SCANNER_SCAN_FILE',
           '-d',
-          'file://${outFile.path}'
+          'file://${outputToRegister.path}'
         ]);
       } catch (_) {}
 
       if (mounted) {
         setState(() {
           task.isDownloading = false;
-          task.savedFilePath = outFile.path;
+          task.savedFilePath = outputToRegister.path;
           final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-          task.status = '$mb МБ • В Галерее (Movies/TeleAtlas)';
+          task.status = '$mb МБ • В Галерее ($_saveFolder)';
         });
       }
     } catch (e) {
@@ -351,9 +373,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
         });
       }
     }
-  }
-
-  void _showAddPlaylistDialog() {
+    }
+    void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
 
@@ -445,7 +466,56 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       ),
     );
   }
-    @override
+
+  void _showFolderDialog() {
+    final presets = [
+      '/storage/emulated/0/Download',
+      '/storage/emulated/0/DCIM/Camera',
+      '/storage/emulated/0/Movies',
+      '/storage/emulated/0/Download/TeleAtlas',
+    ];
+    final ctrl = TextEditingController(text: _saveFolder);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Папка сохранения (Галерея)'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: ctrl,
+              decoration: const InputDecoration(labelText: 'Путь к папке'),
+            ),
+            const SizedBox(height: 10),
+            ...presets.map((p) => ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.folder, size: 20),
+                  title: Text(p, style: const TextStyle(fontSize: 12)),
+                  onTap: () => ctrl.text = p,
+                )),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () async {
+              final val = ctrl.text.trim();
+              if (val.isNotEmpty) {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString('saveFolder', val);
+                setState(() => _saveFolder = val);
+              }
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    );
+  }
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: PageView(
@@ -618,7 +688,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
               child: Padding(
                 padding: EdgeInsets.all(24),
                 child: Text(
-                  'Скачанные передачи появятся здесь и сразу в Галерее телефона (папка Movies/TeleAtlas).',
+                  'Скачанные передачи появятся здесь и сразу в Галерее телефона.',
                   textAlign: TextAlign.center,
                 ),
               ),
@@ -677,17 +747,20 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
           ListTile(
             leading: const Icon(Icons.calendar_month_outlined),
             title: const Text('Адрес телепрограммы (XMLTV)'),
-            subtitle: Text(_xmltvUrl.isEmpty ? 'Из плейлиста или задать вручную' : _xmltvUrl),
+            subtitle: Text(_xmltvUrl.isEmpty ? 'Автопоиск или задать вручную' : _xmltvUrl),
             trailing: const Icon(Icons.chevron_right),
             onTap: _showXmltvDialog,
           ),
-          const ListTile(
-            title: Text('Папка сохранения (Галерея)'),
-            subtitle: Text('/storage/emulated/0/Movies/TeleAtlas (.mp4)'),
-            leading: Icon(Icons.video_library_outlined),
+          ListTile(
+            leading: const Icon(Icons.folder_outlined),
+            title: const Text('Папка сохранения (Галерея)'),
+            subtitle: Text('$_saveFolder (.mp4)'),
+            trailing: const Icon(Icons.chevron_right),
+onTap: _showFolderDialog,
 ),
 ],
 ),
 );
 }
 }
+  
