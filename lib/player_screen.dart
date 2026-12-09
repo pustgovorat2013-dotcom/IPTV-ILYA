@@ -1,8 +1,10 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+
 import 'models.dart';
 
 class PlayerScreen extends StatefulWidget {
@@ -34,6 +36,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   int? _sleepMinutesLeft;
   String? _errorText;
   bool _isBuffering = true;
+  bool _isPlaying = true;
 
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
@@ -41,6 +44,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   StreamSubscription? _bufSub;
   StreamSubscription? _posSub;
   StreamSubscription? _durSub;
+  StreamSubscription? _playSub;
 
   @override
   void initState() {
@@ -55,6 +59,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _bufSub?.cancel();
     _posSub?.cancel();
     _durSub?.cancel();
+    _playSub?.cancel();
 
     _player = Player(
       configuration: const PlayerConfiguration(
@@ -68,6 +73,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
 
+    try {
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        platform.setProperty('force-seekable', 'yes');
+      }
+    } catch (_) {}
+
     _errSub = _player.stream.error.listen((err) {
       if (mounted && err.isNotEmpty) setState(() => _errorText = err);
     });
@@ -80,6 +92,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _durSub = _player.stream.duration.listen((dur) {
       if (mounted) setState(() => _duration = dur);
     });
+    _playSub = _player.stream.playing.listen((playing) {
+      if (mounted) setState(() => _isPlaying = playing);
+    });
   }
 
   void _playChannel(Channel ch) {
@@ -87,6 +102,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _currentChannel = ch;
       _errorText = null;
       _isBuffering = true;
+      _isPlaying = true;
       _position = Duration.zero;
       _duration = Duration.zero;
     });
@@ -95,11 +111,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (isLocalFile) {
       _player.open(Media(ch.url), play: true);
     } else {
+      final ua = ch.userAgent.isNotEmpty
+          ? ch.userAgent
+          : 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36';
       _player.open(
         Media(
           ch.url,
-          httpHeaders: const {
-            'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+          httpHeaders: {
+            'User-Agent': ua,
           },
         ),
         play: true,
@@ -107,19 +126,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
   }
 
-  void _seekRelative(int seconds) {
-    final target = _position + Duration(seconds: seconds);
-    final clamped = target < Duration.zero
-        ? Duration.zero
-        : (_duration > Duration.zero && target > _duration ? _duration : target);
-    _player.seek(clamped);
-  }
-
   void _switchChannel(int delta) {
     if (widget.allChannels.isEmpty) return;
-    final idx = widget.allChannels.indexWhere((c) => c.url == _currentChannel.url);
+    final idx =
+        widget.allChannels.indexWhere((c) => c.url == _currentChannel.url);
     if (idx == -1) return;
-    final nextIdx = (idx + delta + widget.allChannels.length) % widget.allChannels.length;
+    final nextIdx =
+        (idx + delta + widget.allChannels.length) % widget.allChannels.length;
     _playChannel(widget.allChannels[nextIdx]);
   }
 
@@ -144,7 +157,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   void _showArchiveIntervalDialog() {
     DateTime selectedDate = DateTime.now();
-    TimeOfDay startTime = TimeOfDay.fromDateTime(DateTime.now().subtract(const Duration(hours: 1)));
+    TimeOfDay startTime = TimeOfDay.fromDateTime(
+      DateTime.now().subtract(const Duration(hours: 1)),
+    );
     TimeOfDay endTime = TimeOfDay.now();
     final titleController = TextEditingController(text: _currentChannel.name);
 
@@ -175,7 +190,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     firstDate: DateTime.now().subtract(const Duration(days: 14)),
                     lastDate: DateTime.now(),
                   );
-                  if (picked != null) setDialogState(() => selectedDate = picked);
+                  if (picked != null) {
+                    setDialogState(() => selectedDate = picked);
+                  }
                 },
               ),
               Row(
@@ -183,7 +200,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () async {
-                        final t = await showTimePicker(context: ctx, initialTime: startTime);
+                        final t = await showTimePicker(
+                          context: ctx,
+                          initialTime: startTime,
+                        );
                         if (t != null) setDialogState(() => startTime = t);
                       },
                       child: Text('С: ${startTime.format(ctx)}'),
@@ -193,7 +213,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () async {
-                        final t = await showTimePicker(context: ctx, initialTime: endTime);
+                        final t = await showTimePicker(
+                          context: ctx,
+                          initialTime: endTime,
+                        );
                         if (t != null) setDialogState(() => endTime = t);
                       },
                       child: Text('До: ${endTime.format(ctx)}'),
@@ -204,15 +227,37 @@ class _PlayerScreenState extends State<PlayerScreen> {
             ],
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('ОТМЕНА')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('ОТМЕНА'),
+            ),
             FilledButton(
               onPressed: () {
-                final start = DateTime(selectedDate.year, selectedDate.month, selectedDate.day, startTime.hour, startTime.minute);
-                final end = DateTime(selectedDate.year, selectedDate.month, selectedDate.day, endTime.hour, endTime.minute);
+                final start = DateTime(
+                  selectedDate.year,
+                  selectedDate.month,
+                  selectedDate.day,
+                  startTime.hour,
+                  startTime.minute,
+                );
+                final end = DateTime(
+                  selectedDate.year,
+                  selectedDate.month,
+                  selectedDate.day,
+                  endTime.hour,
+                  endTime.minute,
+                );
                 Navigator.pop(ctx);
-                widget.onStartArchiveDownload(_currentChannel, start, end, titleController.text);
+                widget.onStartArchiveDownload(
+                  _currentChannel,
+                  start,
+                  end,
+                  titleController.text,
+                );
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Скачивание запущено (см. вкладку Загрузки)')),
+                  const SnackBar(
+                    content: Text('Скачивание запущено (см. вкладку Загрузки)'),
+                  ),
                 );
               },
               child: const Text('СКАЧАТЬ'),
@@ -222,7 +267,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
       ),
     );
   }
-    void _showSleepDialog() {
+
+  void _showSleepDialog() {
     showDialog(
       context: context,
       builder: (ctx) => SimpleDialog(
@@ -271,6 +317,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _bufSub?.cancel();
     _posSub?.cancel();
     _durSub?.cancel();
+    _playSub?.cancel();
     _player.dispose();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     super.dispose();
@@ -280,7 +327,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget build(BuildContext context) {
     final hasDuration = _duration.inSeconds > 0;
     final maxSecs = hasDuration ? _duration.inSeconds.toDouble() : 1.0;
-    final curSecs = hasDuration ? _position.inSeconds.toDouble().clamp(0.0, maxSecs) : 0.0;
+    final curSecs = hasDuration
+        ? _position.inSeconds.toDouble().clamp(0.0, maxSecs)
+        : 0.0;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -304,12 +353,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.error_outline, color: Colors.redAccent, size: 48),
+                    const Icon(
+                      Icons.error_outline,
+                      color: Colors.redAccent,
+                      size: 48,
+                    ),
                     const SizedBox(height: 12),
                     Text(
                       'Ошибка потока:\n$_errorText',
                       textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      style:
+                          const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
                     const SizedBox(height: 12),
                     FilledButton(
@@ -337,7 +391,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
               right: 0,
               child: SafeArea(
                 child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                   color: Colors.black54,
                   child: Row(
                     children: [
@@ -360,27 +415,42 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         onPressed: () async {
                           final nextHw = !_hwPlus;
                           await _player.dispose();
+                          if (!mounted) return;
                           setState(() => _hwPlus = nextHw);
                           _initPlayer(useHw: nextHw);
                           _playChannel(_currentChannel);
                           if (mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(content: Text(nextHw ? 'Декодер: HW+' : 'Декодер: SW')),
+                              SnackBar(
+                                content: Text(
+                                  nextHw ? 'Декодер: HW+' : 'Декодер: SW',
+                                ),
+                              ),
                             );
                           }
                         },
                         child: Text(
                           _hwPlus ? 'HW+' : 'SW',
-                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                       ),
                       IconButton(
                         icon: Icon(
-                          _currentChannel.isFavorite ? Icons.star : Icons.star_border,
-                          color: _currentChannel.isFavorite ? Colors.amber : Colors.white,
+                          _currentChannel.isFavorite
+                              ? Icons.star
+                              : Icons.star_border,
+                          color: _currentChannel.isFavorite
+                              ? Colors.amber
+                              : Colors.white,
                         ),
                         onPressed: () {
-                          setState(() => _currentChannel.isFavorite = !_currentChannel.isFavorite);
+                          setState(
+                            () => _currentChannel.isFavorite =
+                                !_currentChannel.isFavorite,
+                          );
                           widget.onFavoriteToggled?.call();
                         },
                       ),
@@ -395,18 +465,26 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         itemBuilder: (ctx) => [
                           const PopupMenuItem(
                             value: 'lock',
-                            child: Text('Блокировка экрана', style: TextStyle(color: Colors.white)),
+                            child: Text(
+                              'Блокировка экрана',
+                              style: TextStyle(color: Colors.white),
+                            ),
                           ),
                           PopupMenuItem(
                             value: 'sleep',
                             child: Text(
-                              _sleepMinutesLeft != null ? 'Таймер сна ($_sleepMinutesLeft мин)' : 'Таймер сна',
+                              _sleepMinutesLeft != null
+                                  ? 'Таймер сна ($_sleepMinutesLeft мин)'
+                                  : 'Таймер сна',
                               style: const TextStyle(color: Colors.white),
                             ),
                           ),
                           const PopupMenuItem(
                             value: 'archive',
-                            child: Text('Скачать архив по времени', style: TextStyle(color: Colors.white)),
+                            child: Text(
+                              'Скачать архив по времени',
+                              style: TextStyle(color: Colors.white),
+                            ),
                           ),
                         ],
                       ),
@@ -430,13 +508,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         children: [
                           Text(
                             _formatDuration(_position),
-                            style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
                           ),
                           Expanded(
                             child: SliderTheme(
                               data: SliderTheme.of(context).copyWith(
                                 trackHeight: 3,
-                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                                thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 7,
+                                ),
                               ),
                               child: Slider(
                                 value: curSecs,
@@ -445,14 +528,21 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 activeColor: Colors.lightBlueAccent,
                                 inactiveColor: Colors.white24,
                                 onChanged: hasDuration
-                                    ? (val) => _player.seek(Duration(seconds: val.toInt()))
+                                    ? (val) => _player.seek(
+                                          Duration(seconds: val.toInt()),
+                                        )
                                     : null,
                               ),
                             ),
                           ),
                           Text(
-                            hasDuration ? _formatDuration(_duration) : 'LIVE',
-                            style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            hasDuration
+                                ? _formatDuration(_duration)
+                                : 'LIVE',
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
                           ),
                         ],
                       ),
@@ -460,49 +550,61 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           IconButton(
-                            icon: const Icon(Icons.playlist_play, color: Colors.white, size: 28),
+                            icon: const Icon(
+                              Icons.playlist_play,
+                              color: Colors.white,
+                              size: 28,
+                            ),
                             onPressed: _showChannelsQuickSheet,
                           ),
                           IconButton(
-                            icon: const Icon(Icons.replay_30, color: Colors.white, size: 28),
-                            tooltip: '-30 сек',
-                            onPressed: () => _seekRelative(-30),
-),
-IconButton(
-icon: const Icon(Icons.skip_previous, color: Colors.white, size: 28),
-onPressed: () => _switchChannel(-1),
-),
-IconButton(
-icon: const Icon(Icons.pause, color: Colors.white, size: 34),
-onPressed: () => _player.playOrPause(),
-),
-IconButton(
-icon: const Icon(Icons.skip_next, color: Colors.white, size: 28),
-onPressed: () => _switchChannel(1),
-),
-IconButton(
-icon: const Icon(Icons.forward_30, color: Colors.white, size: 28),
-tooltip: '+30 сек',
-onPressed: () => _seekRelative(30),
-),
-IconButton(
-icon: const Icon(Icons.crop_free, color: Colors.white, size: 26),
-onPressed: () {
-setState(() {
-_videoFit = _videoFit == BoxFit.contain ? BoxFit.cover : BoxFit.contain;
-});
-},
-),
-],
-),
-],
-),
-),
-),
-),
-],
-],
-),
-);
-}
+                            icon: const Icon(
+                              Icons.skip_previous,
+                              color: Colors.white,
+                              size: 28,
+                            ),
+                            onPressed: () => _switchChannel(-1),
+                          ),
+                          IconButton(
+                            icon: Icon(
+                              _isPlaying ? Icons.pause : Icons.play_arrow,
+                              color: Colors.white,
+                              size: 34,
+                            ),
+                            onPressed: () => _player.playOrPause(),
+                          ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.skip_next,
+                              color: Colors.white,
+                              size: 28,
+                            ),
+                            onPressed: () => _switchChannel(1),
+                          ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.crop_free,
+                              color: Colors.white,
+                              size: 26,
+                            ),
+                            onPressed: () {
+                              setState(() {
+                                _videoFit = _videoFit == BoxFit.contain
+                                    ? BoxFit.cover
+                                    : BoxFit.contain;
+                              });
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
