@@ -71,7 +71,6 @@ class DownloadTask {
   final String title;
   final String channelName;
   final String intervalText;
-  final String archiveUrl;
   String status;
   bool isDownloading;
   String? savedFilePath;
@@ -80,7 +79,6 @@ class DownloadTask {
     required this.title,
     required this.channelName,
     required this.intervalText,
-    required this.archiveUrl,
     this.status = 'Ожидание...',
     this.isDownloading = true,
     this.savedFilePath,
@@ -109,6 +107,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
   String? _activePlaylistId;
   List<Channel> _channels = [];
   String _searchQuery = '';
+  String _xmltvUrl = '';
   final List<DownloadTask> _downloads = [];
 
   @override
@@ -119,6 +118,9 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
 
   Future<void> _loadSavedData() async {
     final prefs = await SharedPreferences.getInstance();
+    setState(() {
+      _xmltvUrl = prefs.getString('xmltvUrl') ?? '';
+    });
     final rawPlaylists = prefs.getString('playlists');
     if (rawPlaylists != null) {
       final list = (jsonDecode(rawPlaylists) as List)
@@ -153,11 +155,18 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       } else {
         content = await File(source.sourcePath).readAsString();
       }
-      final parsed = M3uParser.parse(content);
+      final parsed = M3uParser.parseWithMeta(content);
       setState(() {
         _activePlaylistId = source.id;
-        _channels = parsed;
+        _channels = parsed.channels;
+        if (parsed.xmltvUrl != null && parsed.xmltvUrl!.isNotEmpty) {
+          _xmltvUrl = parsed.xmltvUrl!;
+        }
       });
+      final prefs = await SharedPreferences.getInstance();
+      if (_xmltvUrl.isNotEmpty) {
+        await prefs.setString('xmltvUrl', _xmltvUrl);
+      }
       await _savePlaylists();
     } catch (e) {
       if (mounted) {
@@ -168,17 +177,45 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     }
   }
 
-  String _buildArchiveUrl(Channel ch, DateTime start, DateTime end) {
+  List<String> _buildCandidateArchiveUrls(Channel ch, DateTime start, DateTime end) {
     final utcStart = start.toUtc().millisecondsSinceEpoch ~/ 1000;
+    final utcEnd = end.toUtc().millisecondsSinceEpoch ~/ 1000;
     final duration = end.difference(start).inSeconds;
+    final nowUtc = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000;
+    final candidates = <String>[];
+
+    if (ch.catchupSource.isNotEmpty) {
+      String src = ch.catchupSource;
+      if (!src.startsWith('http')) {
+        final base = ch.url.substring(0, ch.url.lastIndexOf('/') + 1);
+        src = '$base$src';
+      }
+      candidates.add(src
+          .replaceAll('{utc}', '$utcStart')
+          .replaceAll('\${start}', '$utcStart')
+          .replaceAll('{utcend}', '$utcEnd')
+          .replaceAll('\${end}', '$utcEnd')
+          .replaceAll('{duration}', '$duration')
+          .replaceAll('\${duration}', '$duration')
+          .replaceAll('{lutc}', '$nowUtc'));
+    }
+
+    if (ch.url.contains('index.m3u8')) {
+      candidates.add(ch.url.replaceAll('index.m3u8', 'archive-$utcStart-$duration.m3u8'));
+      candidates.add(ch.url.replaceAll('index.m3u8', 'timeshift_abs-$utcStart.m3u8'));
+    }
+
     final sep = ch.url.contains('?') ? '&' : '?';
-    return '${ch.url}${sep}utc=$utcStart&lutc=$utcStart&duration=$duration';
+    candidates.add('${ch.url}${sep}utc=$utcStart&lutc=$nowUtc&duration=$duration');
+    candidates.add('${ch.url}${sep}timeshift=$utcStart');
+    return candidates;
   }
 
   void _playArchiveStream(Channel ch, DateTime start, DateTime end) {
+    final urls = _buildCandidateArchiveUrls(ch, start, end);
     final archiveCh = Channel(
       name: '${ch.name} (Архив)',
-      url: _buildArchiveUrl(ch, start, end),
+      url: urls.first,
       logo: ch.logo,
       group: ch.group,
     );
@@ -194,80 +231,92 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     );
   }
 
+  Future<List<Uri>> _resolveSegments(String m3u8Url) async {
+    final res = await http.get(
+      Uri.parse(m3u8Url),
+      headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
+    );
+    if (res.statusCode != 200) return [];
+    final body = utf8.decode(res.bodyBytes, allowMalformed: true);
+    final baseUri = Uri.parse(m3u8Url);
+    final lines = const LineSplitter().convert(body);
+
+    final segments = <Uri>[];
+    String? nestedPlaylist;
+    for (final raw in lines) {
+      final line = raw.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      final resolved = baseUri.resolve(line);
+      if (line.contains('.m3u8')) {
+        nestedPlaylist = resolved.toString();
+      } else {
+        segments.add(resolved);
+      }
+    }
+    if (segments.isEmpty && nestedPlaylist != null) {
+      return _resolveSegments(nestedPlaylist);
+    }
+    return segments;
+  }
+
   Future<void> _startRealArchiveDownload(
     Channel ch,
     DateTime start,
     DateTime end,
     String title,
   ) async {
-    final archiveLink = _buildArchiveUrl(ch, start, end);
     final task = DownloadTask(
       title: title,
       channelName: ch.name,
       intervalText:
           '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')} ${start.hour.toString().padLeft(2, '0')}:${start.minute.toString().padLeft(2, '0')} - ${end.hour.toString().padLeft(2, '0')}:${end.minute.toString().padLeft(2, '0')}',
-      archiveUrl: archiveLink,
-      status: 'Получение списка сегментов...',
+      status: 'Поиск потока архива...',
     );
 
     setState(() => _downloads.insert(0, task));
 
     try {
-      final dir = Directory('/storage/emulated/0/Download/TeleAtlas');
+      final candidates = _buildCandidateArchiveUrls(ch, start, end);
+      List<Uri> bestSegments = [];
+
+      for (final url in candidates) {
+        final segs = await _resolveSegments(url);
+        if (segs.length > bestSegments.length) {
+          bestSegments = segs;
+        }
+        if (bestSegments.length > 10) break;
+      }
+
+      if (bestSegments.length <= 5) {
+        setState(() {
+          task.isDownloading = false;
+          task.status = 'Архив за это время не найден (сервер отдал только прямой эфир)';
+        });
+        return;
+      }
+
+      final dir = Directory('/storage/emulated/0/Movies/TeleAtlas');
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
 
       final safeName = title.replaceAll(RegExp(r'[^\w\sа-яА-ЯёЁ-]'), '_');
-      final fileName = '${start.year}-${start.month}-${start.day}_${start.hour}-${start.minute}_$safeName.ts';
+      final fileName = '${start.day.toString().padLeft(2, '0')}.${start.month.toString().padLeft(2, '0')}_${start.hour.toString().padLeft(2, '0')}-${start.minute.toString().padLeft(2, '0')}_$safeName.mp4';
       final outFile = File('${dir.path}/$fileName');
-
-      final m3u8Res = await http.get(
-        Uri.parse(archiveLink),
-        headers: {'User-Agent': 'Mozilla/5.0'},
-      );
-
-      if (m3u8Res.statusCode != 200) {
-        setState(() {
-          task.isDownloading = false;
-          task.status = 'Ошибка сервера: код ${m3u8Res.statusCode}';
-        });
-        return;
-      }
-
-      final body = utf8.decode(m3u8Res.bodyBytes, allowMalformed: true);
-      final baseUri = Uri.parse(archiveLink);
-      final lines = const LineSplitter().convert(body);
-
-      final segmentUrls = <Uri>[];
-      for (final line in lines) {
-        final trimmed = line.trim();
-        if (trimmed.isNotEmpty && !trimmed.startsWith('#')) {
-          segmentUrls.add(baseUri.resolve(trimmed));
-        }
-      }
-
-      if (segmentUrls.isEmpty) {
-        setState(() {
-          task.isDownloading = false;
-          task.status = 'Архив не найден на сервере провайдера';
-        });
-        return;
-      }
 
       final sink = outFile.openWrite();
       int totalBytes = 0;
 
-      for (int i = 0; i < segmentUrls.length; i++) {
+      for (int i = 0; i < bestSegments.length; i++) {
         if (!task.isDownloading) break;
-        final segRes = await http.get(segmentUrls[i]);
+        final segRes = await http.get(bestSegments[i]);
         if (segRes.statusCode == 200) {
           sink.add(segRes.bodyBytes);
           totalBytes += segRes.bodyBytes.length;
-          if (mounted) {
+          if (mounted && i % 3 == 0) {
             setState(() {
               final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-              task.status = 'Скачано: $mb МБ (${i + 1}/${segmentUrls.length})';
+                            task.status = 'Скачано: $mb МБ (${i + 1}/${bestSegments.length})';
             });
           }
         }
@@ -276,12 +325,22 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       await sink.flush();
       await sink.close();
 
+      try {
+        await Process.run('am', [
+          'broadcast',
+          '-a',
+          'android.intent.action.MEDIA_SCANNER_SCAN_FILE',
+          '-d',
+          'file://${outFile.path}'
+        ]);
+      } catch (_) {}
+
       if (mounted) {
         setState(() {
           task.isDownloading = false;
           task.savedFilePath = outFile.path;
           final mb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
-          task.status = 'Готово ($mb МБ) • Папка Download/TeleAtlas';
+          task.status = '$mb МБ • В Галерее (Movies/TeleAtlas)';
         });
       }
     } catch (e) {
@@ -293,7 +352,8 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
       }
     }
   }
-    void _showAddPlaylistDialog() {
+
+  void _showAddPlaylistDialog() {
     final nameCtrl = TextEditingController();
     final urlCtrl = TextEditingController();
 
@@ -357,7 +417,35 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
     );
   }
 
-  @override
+  void _showXmltvDialog() {
+    final ctrl = TextEditingController(text: _xmltvUrl);
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Адрес телепрограммы (XMLTV)'),
+        content: TextField(
+          controller: ctrl,
+          decoration: const InputDecoration(
+            hintText: 'http://.../epg.xml.gz',
+            labelText: 'Ссылка на XMLTV',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
+          FilledButton(
+            onPressed: () async {
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setString('xmltvUrl', ctrl.text.trim());
+              setState(() => _xmltvUrl = ctrl.text.trim());
+              if (ctx.mounted) Navigator.pop(ctx);
+            },
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    );
+  }
+    @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: PageView(
@@ -466,6 +554,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                             MaterialPageRoute(
                               builder: (_) => ChannelScheduleScreen(
                                 channel: ch,
+                                xmltvUrl: _xmltvUrl,
                                 onPlayArchive: _playArchiveStream,
                                 onDownloadArchive: _startRealArchiveDownload,
                               ),
@@ -483,6 +572,7 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
                           channel: ch,
                           allChannels: _channels,
                           onStartArchiveDownload: _startRealArchiveDownload,
+                          onFavoriteToggled: () => setState(() {}),
                         ),
                       ),
                     );
@@ -522,55 +612,79 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
 
   Widget _buildDownloadsTab() {
     return Scaffold(
-      appBar: AppBar(title: const Text('Архив и Загрузки')),
+      appBar: AppBar(title: const Text('Библиотека • Загрузки')),
       body: _downloads.isEmpty
           ? const Center(
               child: Padding(
                 padding: EdgeInsets.all(24),
                 child: Text(
-                  'Нажмите на стрелку > рядом с каналом или иконку загрузки в плеере, чтобы скачать передачу в папку Download/TeleAtlas.',
+                  'Скачанные передачи появятся здесь и сразу в Галерее телефона (папка Movies/TeleAtlas).',
                   textAlign: TextAlign.center,
                 ),
               ),
             )
-          : ListView.builder(
+          : ListView.separated(
               itemCount: _downloads.length,
+              separatorBuilder: (_, __) => const Divider(height: 1),
               itemBuilder: (ctx, i) {
                 final item = _downloads[i];
                 return ListTile(
                   leading: Icon(
-                    item.isDownloading ? Icons.downloading : Icons.video_file_outlined,
+                    item.isDownloading ? Icons.downloading : Icons.play_arrow_rounded,
                     color: item.isDownloading ? Colors.lightBlueAccent : Colors.green,
-),
-title: Text(item.title),
-subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
-isThreeLine: true,
-trailing: item.isDownloading
-? IconButton(
-icon: const Icon(Icons.stop_circle_outlined, color: Colors.redAccent),
-onPressed: () => setState(() => item.isDownloading = false),
-)
-: null,
-);
-},
-),
-);
-}
-Widget _buildSettingsTab() {
-return Scaffold(
-appBar: AppBar(title: const Text('Настройки')),
-body: ListView(
-children: [
-SwitchListTile(
-title: const Text('Тёмная тема'),
-subtitle: const Text('Переключение светлого и тёмного режима'),
-value: widget.isDark,
-onChanged: widget.onThemeChanged,
-),
-const ListTile(
-title: Text('Папка сохранения архивов'),
-subtitle: Text('/storage/emulated/0/Download/TeleAtlas'),
-leading: Icon(Icons.folder_outlined),
+                    size: 32,
+                  ),
+                  title: Text(item.title, style: const TextStyle(fontWeight: FontWeight.w500)),
+                  subtitle: Text('${item.channelName} • ${item.intervalText}\n${item.status}'),
+                  isThreeLine: true,
+                  trailing: item.isDownloading
+                      ? IconButton(
+                          icon: const Icon(Icons.stop_circle_outlined, color: Colors.redAccent),
+                          onPressed: () => setState(() => item.isDownloading = false),
+                        )
+                      : const Icon(Icons.chevron_right),
+                  onTap: () {
+                    if (item.savedFilePath != null && !item.isDownloading) {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => PlayerScreen(
+                            channel: Channel(name: item.title, url: item.savedFilePath!),
+                            allChannels: const [],
+                            onStartArchiveDownload: _startRealArchiveDownload,
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildSettingsTab() {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Настройки')),
+      body: ListView(
+        children: [
+          SwitchListTile(
+            title: const Text('Тёмная тема'),
+            subtitle: const Text('Переключение светлого и тёмного режима'),
+            value: widget.isDark,
+            onChanged: widget.onThemeChanged,
+          ),
+          ListTile(
+            leading: const Icon(Icons.calendar_month_outlined),
+            title: const Text('Адрес телепрограммы (XMLTV)'),
+            subtitle: Text(_xmltvUrl.isEmpty ? 'Из плейлиста или задать вручную' : _xmltvUrl),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _showXmltvDialog,
+          ),
+          const ListTile(
+            title: Text('Папка сохранения (Галерея)'),
+            subtitle: Text('/storage/emulated/0/Movies/TeleAtlas (.mp4)'),
+            leading: Icon(Icons.video_library_outlined),
 ),
 ],
 ),
