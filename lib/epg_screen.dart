@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
 import 'models.dart';
 
 class EpgProgram {
@@ -17,25 +19,83 @@ class EpgProgram {
   });
 }
 
+class RegionalEpgPreset {
+  final String id;
+  final String label;
+  final int defaultShiftMinutes;
+  final List<String> cityKeywords;
+
+  const RegionalEpgPreset({
+    required this.id,
+    required this.label,
+    required this.defaultShiftMinutes,
+    this.cityKeywords = const [],
+  });
+}
+
+const List<RegionalEpgPreset> kRegionalEpgPresets = [
+  RegionalEpgPreset(
+    id: 'auto',
+    label: 'Авто (по каналу и поясу)',
+    defaultShiftMinutes: 0,
+  ),
+  RegionalEpgPreset(
+    id: 'moscow',
+    label: 'Москва / Федеральное (+0 ч)',
+    defaultShiftMinutes: 0,
+    cityKeywords: ['москва', 'мск'],
+  ),
+  RegionalEpgPreset(
+    id: 'plus2',
+    label: 'Екатеринбург / Урал (+2 ч)',
+    defaultShiftMinutes: 120,
+    cityKeywords: ['екатеринбург', 'урал', '+2'],
+  ),
+  RegionalEpgPreset(
+    id: 'plus4',
+    label: 'Красноярск / Новосибирск (+4 ч)',
+    defaultShiftMinutes: 240,
+    cityKeywords: ['красноярск', 'новосибирск', '+4'],
+  ),
+  RegionalEpgPreset(
+    id: 'plus7',
+    label: 'Иркутск / Чита / Якутск (+7 ч)',
+    defaultShiftMinutes: 420,
+    cityKeywords: ['иркутск', 'чита', 'якутск', '+7'],
+  ),
+  RegionalEpgPreset(
+    id: 'plus9',
+    label: 'Владивосток / Дальний Восток (+9 ч)',
+    defaultShiftMinutes: 540,
+    cityKeywords: ['владивосток', 'хабаровск', 'дв', '+9'],
+  ),
+  RegionalEpgPreset(
+    id: 'custom_xml',
+    label: 'Свой региональный XMLTV URL',
+    defaultShiftMinutes: 0,
+  ),
+];
+
 class XmltvCache {
-  static String? cachedSource;
-  static String? cachedXml;
+  static final Map<String, String> _cacheByUrl = {};
 
   static Future<String?> getXml(String customUrl) async {
     final sources = <String>[
-      if (customUrl.isNotEmpty) customUrl,
+      if (customUrl.trim().isNotEmpty) customUrl.trim(),
       'https://iptvx.one',
       'https://it999.ru',
       'https://teleguide.info',
     ];
 
     for (final url in sources) {
-      if (cachedSource == url && cachedXml != null) return cachedXml;
+      if (_cacheByUrl.containsKey(url)) return _cacheByUrl[url];
       try {
-        final res = await http.get(
-          Uri.parse(url),
-          headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
-        ).timeout(const Duration(seconds: 15));
+        final res = await http
+            .get(
+              Uri.parse(url),
+              headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
+            )
+            .timeout(const Duration(seconds: 15));
 
         if (res.statusCode == 200 && res.bodyBytes.length > 1000) {
           List<int> bytes = res.bodyBytes;
@@ -45,9 +105,8 @@ class XmltvCache {
           }
           final decoded = utf8.decode(bytes, allowMalformed: true);
           if (decoded.contains('<programme')) {
-            cachedSource = url;
-            cachedXml = decoded;
-            return cachedXml;
+            _cacheByUrl[url] = decoded;
+            return decoded;
           }
         }
       } catch (_) {}
@@ -75,23 +134,37 @@ class ChannelScheduleScreen extends StatefulWidget {
   @override
   State<ChannelScheduleScreen> createState() => _ChannelScheduleScreenState();
 }
+
 class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
   late List<DateTime> _days;
   int _selectedDayIdx = 6;
   int _tzOffsetMinutes = 0;
+  String _regionId = 'auto';
+  String _regionXmlUrl = '';
   String _archiveMode = 'Из плейлиста';
   String _customArchiveTemplate = '';
   int _archiveDays = 3;
 
   String? _channelSlug;
   String? _xmlChannelId;
+  String? _activeXmlContent;
   bool _isLoading = true;
   List<EpgProgram> _programs = [];
 
   final List<String> _weekdays = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
   final List<String> _months = [
-    'января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
-    'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'
+    'января',
+    'февраля',
+    'марта',
+    'апреля',
+    'мая',
+    'июня',
+    'июля',
+    'августа',
+    'сентября',
+    'октября',
+    'ноября',
+    'декабря',
   ];
 
   @override
@@ -112,9 +185,12 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     final prefs = await SharedPreferences.getInstance();
     final key = widget.channel.name;
     setState(() {
+      _regionId = prefs.getString('epg_region_$key') ?? 'auto';
+      _regionXmlUrl = prefs.getString('epg_region_url_$key') ?? '';
       _tzOffsetMinutes = prefs.getInt('epg_shift_$key') ?? _tzOffsetMinutes;
       _archiveMode = prefs.getString('arch_mode_$key') ?? 'Из плейлиста';
-      _customArchiveTemplate = prefs.getString('arch_tpl_$key') ?? _customArchiveTemplate;
+      _customArchiveTemplate =
+          prefs.getString('arch_tpl_$key') ?? _customArchiveTemplate;
       _archiveDays = prefs.getInt('arch_days_$key') ?? _archiveDays;
     });
   }
@@ -127,13 +203,25 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
   String _cleanChannelName(String name) {
     return name
         .replaceAll(RegExp(r'\([^)]*\)'), '')
-        .replaceAll(RegExp(r'\b(HD|FHD|4K|SD|50fps|Orig)\b', caseSensitive: false), '')
+        .replaceAll(
+          RegExp(r'\b(HD|FHD|4K|SD|50fps|Orig)\b', caseSensitive: false),
+          '',
+        )
         .trim()
         .toLowerCase();
   }
 
+  RegionalEpgPreset get _currentRegionPreset {
+    return kRegionalEpgPresets.firstWhere(
+      (p) => p.id == _regionId,
+      orElse: () => kRegionalEpgPresets.first,
+    );
+  }
+
   DateTime? _parseXmltvDate(String raw) {
-    final m = RegExp(r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-]\d{4}))?').firstMatch(raw.trim());
+    final m = RegExp(
+      r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-]\d{4}))?',
+    ).firstMatch(raw.trim());
     if (m == null) return null;
     var utc = DateTime.utc(
       int.parse(m.group(1)!),
@@ -146,21 +234,34 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     final tz = m.group(7);
     if (tz != null && tz.length == 5) {
       final sign = tz.startsWith('-') ? -1 : 1;
-      utc = utc.subtract(Duration(
-        hours: sign * int.parse(tz.substring(1, 3)),
-        minutes: sign * int.parse(tz.substring(3, 5)),
-      ));
+      utc = utc.subtract(
+        Duration(
+          hours: sign * int.parse(tz.substring(1, 3)),
+          minutes: sign * int.parse(tz.substring(3, 5)),
+        ),
+      );
     }
     return utc.toLocal();
   }
-    Future<void> _initAndLoad() async {
-    setState(() => _isLoading = true);
+
+  Future<void> _initAndLoad() async {
+    setState(() {
+      _isLoading = true;
+      _xmlChannelId = null;
+      _activeXmlContent = null;
+    });
     final cleanName = _cleanChannelName(widget.channel.name);
+    final sourceUrl =
+        (_regionId == 'custom_xml' && _regionXmlUrl.trim().isNotEmpty)
+            ? _regionXmlUrl.trim()
+            : widget.xmltvUrl;
 
     try {
-      final xml = await XmltvCache.getXml(widget.xmltvUrl);
+      final xml = await XmltvCache.getXml(sourceUrl);
       if (xml != null) {
-        if (widget.channel.tvgId.isNotEmpty && xml.contains('id="${widget.channel.tvgId}"')) {
+        _activeXmlContent = xml;
+        if (widget.channel.tvgId.isNotEmpty &&
+            xml.contains('id="${widget.channel.tvgId}"')) {
           _xmlChannelId = widget.channel.tvgId;
         } else {
           final chMatches = RegExp(
@@ -168,14 +269,24 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
             caseSensitive: false,
           ).allMatches(xml);
 
+          String? fallbackMatchId;
           for (final m in chMatches) {
             final id = m.group(1)!;
             final dName = _cleanChannelName(m.group(2)!);
-            if (dName == cleanName || dName.contains(cleanName) || cleanName.contains(dName)) {
-              _xmlChannelId = id;
-              break;
+            if (dName == cleanName ||
+                dName.contains(cleanName) ||
+                cleanName.contains(dName)) {
+              fallbackMatchId ??= id;
+              final lowerRaw = m.group(0)!.toLowerCase();
+              final matchesRegion = _currentRegionPreset.cityKeywords
+                  .any((kw) => lowerRaw.contains(kw));
+              if (matchesRegion) {
+                _xmlChannelId = id;
+                break;
+              }
             }
           }
+          _xmlChannelId ??= fallbackMatchId;
         }
       }
     } catch (_) {}
@@ -222,8 +333,9 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     }
 
     await _loadProgramsForDay(_days[_selectedDayIdx]);
-    }
-    Future<void> _loadProgramsForDay(DateTime day) async {
+  }
+
+  Future<void> _loadProgramsForDay(DateTime day) async {
     setState(() {
       _isLoading = true;
       _programs = [];
@@ -233,12 +345,12 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     final dayStart = DateTime(day.year, day.month, day.day, 0, 0);
     final dayEnd = dayStart.add(const Duration(days: 1));
 
-    if (_xmlChannelId != null && XmltvCache.cachedXml != null) {
+    if (_xmlChannelId != null && _activeXmlContent != null) {
       final escapedId = RegExp.escape(_xmlChannelId!);
       final progMatches = RegExp(
         '<programme[^>]*start="([^"]+)"[^>]*stop="([^"]+)"[^>]*channel="$escapedId"[^>]*>[\\s\\S]*?<title[^>]*>([^<]+)</title>',
         caseSensitive: false,
-      ).allMatches(XmltvCache.cachedXml!);
+      ).allMatches(_activeXmlContent!);
 
       for (final m in progMatches) {
         final st = _parseXmltvDate(m.group(1)!);
@@ -248,7 +360,9 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
           final shiftedStart = st.add(Duration(minutes: _tzOffsetMinutes));
           final shiftedEnd = en.add(Duration(minutes: _tzOffsetMinutes));
           if (shiftedEnd.isAfter(dayStart) && shiftedStart.isBefore(dayEnd)) {
-            parsed.add(EpgProgram(start: shiftedStart, end: shiftedEnd, title: title));
+            parsed.add(
+              EpgProgram(start: shiftedStart, end: shiftedEnd, title: title),
+            );
           }
         }
       }
@@ -266,19 +380,29 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
 
         if (res.statusCode == 200) {
           final html = utf8.decode(res.bodyBytes, allowMalformed: true);
-          final items = RegExp(r'>(\d{2}:\d{2})<[\s\S]{1,400}?>([^<]{3,140})<').allMatches(html);
+          final items = RegExp(
+            r'>(\d{2}:\d{2})<[\s\S]{1,400}?>([^<]{3,140})<',
+          ).allMatches(html);
 
-          final rawList = <Map<String, dynamic>>[];
+          final rawList = >[];
           for (final m in items) {
             final timePart = m.group(1)!;
             final titlePart = m.group(2)!.trim();
             if (titlePart.startsWith('http') ||
                 titlePart.contains('{') ||
                 titlePart == 'Меню' ||
-                titlePart == 'Сейчас') continue;
+                titlePart == 'Сейчас') {
+              continue;
+            }
 
             final parts = timePart.split(':');
-            DateTime dt = DateTime(day.year, day.month, day.day, int.parse(parts[0]), int.parse(parts[1]));
+            DateTime dt = DateTime(
+              day.year,
+              day.month,
+              day.day,
+              int.parse(parts[0]),
+              int.parse(parts[1]),
+            );
             if (rawList.isNotEmpty && dt.isBefore(rawList.last['start'])) {
               dt = dt.add(const Duration(days: 1));
             }
@@ -291,7 +415,13 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
             final end = (i + 1 < rawList.length)
                 ? rawList[i + 1]['start'] as DateTime
                 : start.add(const Duration(hours: 1));
-            parsed.add(EpgProgram(start: start, end: end, title: rawList[i]['title'] as String));
+            parsed.add(
+              EpgProgram(
+                start: start,
+                end: end,
+                title: rawList[i]['title'] as String,
+              ),
+            );
           }
         }
       } catch (_) {}
@@ -301,12 +431,20 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       for (int i = 0; i < 24; i++) {
         final h = (6 + i) % 24;
         final slotDate = h < 6 ? day.add(const Duration(days: 1)) : day;
-        final start = DateTime(slotDate.year, slotDate.month, slotDate.day, h, 0);
-        parsed.add(EpgProgram(
-          start: start,
-          end: start.add(const Duration(hours: 1)),
-          title: 'Эфир ${h.toString().padLeft(2, '0')}:00',
-        ));
+        final start = DateTime(
+          slotDate.year,
+          slotDate.month,
+          slotDate.day,
+          h,
+          0,
+        );
+        parsed.add(
+          EpgProgram(
+            start: start,
+            end: start.add(const Duration(hours: 1)),
+            title: 'Эфир ${h.toString().padLeft(2, '0')}:00',
+          ),
+        );
       }
     }
 
@@ -316,8 +454,9 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
         _isLoading = false;
       });
     }
-    }
-    void _showChannelSettingsSheet() {
+  }
+
+  void _showChannelSettingsSheet() {
     showModalBottomSheet(
       context: context,
       builder: (ctx) => SafeArea(
@@ -327,7 +466,21 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-              child: Text(widget.channel.name, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+              child: Text(
+                widget.channel.name,
+                style: const TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            ListTile(
+              title: const Text('Региональная телепрограмма'),
+              subtitle: Text(_currentRegionPreset.label),
+              onTap: () {
+                Navigator.pop(ctx);
+                _showRegionalEpgDialog();
+              },
             ),
             ListTile(
               title: const Text('Время телепрограммы'),
@@ -339,11 +492,99 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
             ),
             ListTile(
               title: const Text('Параметры архива'),
-              subtitle: Text('Тип: $_archiveMode • Глубина: $_archiveDays сут.'),
+              subtitle: Text(
+                'Тип: $_archiveMode • Глубина: $_archiveDays сут.',
+              ),
               onTap: () {
                 Navigator.pop(ctx);
                 _showArchiveParamsDialog();
               },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showRegionalEpgDialog() {
+    String selectedId = _regionId;
+    final urlCtrl = TextEditingController(text: _regionXmlUrl);
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Региональная телепрограмма'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Выберите регион или часовой пояс для программы этого канала:',
+                  style: TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 10),
+                ...kRegionalEpgPresets.map(
+                  (preset) => RadioListTile<String>(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      preset.label,
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                    value: preset.id,
+                    groupValue: selectedId,
+                    onChanged: (val) {
+                      if (val == null) return;
+                      setDlg(() => selectedId = val);
+                    },
+                  ),
+                ),
+                if (selectedId == 'custom_xml') ...[
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: urlCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'URL регионального XMLTV (.xml / .xml.gz)',
+                      hintText: 'https://.../region-epg.xml.gz',
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('ОТМЕНА'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final preset = kRegionalEpgPresets.firstWhere(
+                  (p) => p.id == selectedId,
+                  orElse: () => kRegionalEpgPresets.first,
+                );
+                final nextShift = selectedId == 'auto'
+                    ? _extractTimezoneOffset(widget.channel.name) * 60
+                    : preset.defaultShiftMinutes;
+
+                final prefs = await SharedPreferences.getInstance();
+                final key = widget.channel.name;
+                await prefs.setString('epg_region_$key', selectedId);
+                await prefs.setString('epg_region_url_$key', urlCtrl.text.trim());
+                await prefs.setInt('epg_shift_$key', nextShift);
+
+                if (!mounted) return;
+                setState(() {
+                  _regionId = selectedId;
+                  _regionXmlUrl = urlCtrl.text.trim();
+                  _tzOffsetMinutes = nextShift;
+                });
+                if (ctx.mounted) Navigator.pop(ctx);
+                await _initAndLoad();
+              },
+              child: const Text('СОХРАНИТЬ'),
             ),
           ],
         ),
@@ -380,7 +621,10 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
             },
             child: const Text('АВТОМАТИЧЕСКИ'),
           ),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('ОТМЕНА')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('ОТМЕНА'),
+          ),
           FilledButton(
             onPressed: () async {
               final val = int.tryParse(ctrl.text.trim()) ?? 0;
@@ -429,7 +673,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       ),
     );
   }
-    Future<void> _runArchiveAutoCheck() async {
+
+  Future<void> _runArchiveAutoCheck() async {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('Проверка архива на сервере...')),
     );
@@ -449,21 +694,25 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
         .replaceAll('{timestamp}', '$testStart');
 
     final sep = widget.channel.url.contains('?') ? '&' : '?';
-    final cleanQuery = query.startsWith('?') || query.startsWith('&') ? query.substring(1) : query;
+    final cleanQuery =
+        query.startsWith('?') || query.startsWith('&') ? query.substring(1) : query;
     final testUrl = '${widget.channel.url}$sep$cleanQuery';
 
     try {
-      final res = await http.get(
-        Uri.parse(testUrl),
-        headers: {
-          'User-Agent': widget.channel.userAgent.isNotEmpty
-              ? widget.channel.userAgent
-              : 'Mozilla/5.0 (Linux; Android 13)',
-        },
-      ).timeout(const Duration(seconds: 10));
+      final res = await http
+          .get(
+            Uri.parse(testUrl),
+            headers: {
+              'User-Agent': widget.channel.userAgent.isNotEmpty
+                  ? widget.channel.userAgent
+                  : 'Mozilla/5.0 (Linux; Android 13)',
+            },
+          )
+          .timeout(const Duration(seconds: 10));
 
       if (!mounted) return;
-      if (res.statusCode == 200 && (res.body.contains('.ts') || res.body.contains('.m3u8'))) {
+      if (res.statusCode == 200 &&
+          (res.body.contains('.ts') || res.body.contains('.m3u8'))) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Архив работает! Поток найден (HTTP 200)'),
@@ -472,7 +721,11 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
         );
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Ответ сервера: код ${res.statusCode}. Проверьте шаблон вручную.')),
+          SnackBar(
+            content: Text(
+              'Ответ сервера: код ${res.statusCode}. Проверьте шаблон вручную.',
+            ),
+          ),
         );
       }
     } catch (e) {
@@ -493,7 +746,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       'Flussonic',
       'Xtream Codes',
     ];
-    String selectedMode = modes.contains(_archiveMode) ? _archiveMode : modes.first;
+    String selectedMode =
+        modes.contains(_archiveMode) ? _archiveMode : modes.first;
     final tplCtrl = TextEditingController(text: _customArchiveTemplate);
     final daysCtrl = TextEditingController(text: '$_archiveDays');
 
@@ -508,7 +762,9 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
               DropdownButtonFormField<String>(
                 value: selectedMode,
                 isExpanded: true,
-                items: modes.map((m) => DropdownMenuItem(value: m, child: Text(m))).toList(),
+                items: modes
+                    .map((m) => DropdownMenuItem(value: m, child: Text(m)))
+                    .toList(),
                 onChanged: (v) => setDlgState(() => selectedMode = v!),
               ),
               const SizedBox(height: 10),
@@ -520,12 +776,16 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
               TextField(
                 controller: daysCtrl,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Глубина архива (суток)'),
+                decoration:
+                    const InputDecoration(labelText: 'Глубина архива (суток)'),
               ),
             ],
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('ОТМЕНА')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('ОТМЕНА'),
+            ),
             FilledButton(
               onPressed: () async {
                 final prefs = await SharedPreferences.getInstance();
@@ -548,7 +808,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       ),
     );
   }
-    void _showCustomIntervalDialog() {
+
+  void _showCustomIntervalDialog() {
     final day = _days[_selectedDayIdx];
     TimeOfDay startTime = const TimeOfDay(hour: 18, minute: 0);
     TimeOfDay endTime = const TimeOfDay(hour: 19, minute: 0);
@@ -572,7 +833,10 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () async {
-                        final t = await showTimePicker(context: ctx, initialTime: startTime);
+                        final t = await showTimePicker(
+                          context: ctx,
+                          initialTime: startTime,
+                        );
                         if (t != null) setDlg(() => startTime = t);
                       },
                       child: Text('С: ${startTime.format(ctx)}'),
@@ -582,7 +846,10 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                   Expanded(
                     child: OutlinedButton(
                       onPressed: () async {
-                        final t = await showTimePicker(context: ctx, initialTime: endTime);
+                        final t = await showTimePicker(
+                          context: ctx,
+                          initialTime: endTime,
+                        );
                         if (t != null) setDlg(() => endTime = t);
                       },
                       child: Text('До: ${endTime.format(ctx)}'),
@@ -593,16 +860,38 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
             ],
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('ОТМЕНА')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('ОТМЕНА'),
+            ),
             FilledButton(
               onPressed: () {
-                final st = DateTime(day.year, day.month, day.day, startTime.hour, startTime.minute);
-                var en = DateTime(day.year, day.month, day.day, endTime.hour, endTime.minute);
+                final st = DateTime(
+                  day.year,
+                  day.month,
+                  day.day,
+                  startTime.hour,
+                  startTime.minute,
+                );
+                var en = DateTime(
+                  day.year,
+                  day.month,
+                  day.day,
+                  endTime.hour,
+                  endTime.minute,
+                );
                 if (en.isBefore(st)) en = en.add(const Duration(days: 1));
                 Navigator.pop(ctx);
-                widget.onDownloadArchive(widget.channel, st, en, titleCtrl.text.trim());
+                widget.onDownloadArchive(
+                  widget.channel,
+                  st,
+                  en,
+                  titleCtrl.text.trim(),
+                );
                 ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Загрузка по интервалу запущена')),
+                  const SnackBar(
+                    content: Text('Загрузка по интервалу запущена'),
+                  ),
                 );
               },
               child: const Text('СКАЧАТЬ'),
@@ -618,7 +907,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     final m = _months[d.month - 1];
     return '$wd, ${d.day} $m';
   }
-    @override
+
+  @override
   Widget build(BuildContext context) {
     final now = DateTime.now();
     final currentDay = _days[_selectedDayIdx];
@@ -649,7 +939,12 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: widget.channel.logo.isNotEmpty
-                      ? Image.network(widget.channel.logo, fit: BoxFit.contain, errorBuilder: (c, e, s) => const Icon(Icons.tv, color: Colors.black))
+                      ? Image.network(
+                          widget.channel.logo,
+                          fit: BoxFit.contain,
+                          errorBuilder: (c, e, s) =>
+                              const Icon(Icons.tv, color: Colors.black),
+                        )
                       : const Icon(Icons.tv, color: Colors.black),
                 ),
                 const SizedBox(width: 14),
@@ -659,12 +954,27 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                     children: [
                       Text(
                         widget.channel.group.toUpperCase(),
-                        style: const TextStyle(fontSize: 11, color: Colors.grey, letterSpacing: 0.5),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Colors.grey,
+                          letterSpacing: 0.5,
+                        ),
                       ),
                       Text(
                         widget.channel.name,
-                        style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                        style: const TextStyle(
+                          fontSize: 22,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
+                      if (_regionId != 'auto')
+                        Text(
+                          'Регион: ${_currentRegionPreset.label}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.lightBlueAccent,
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -686,12 +996,20 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                 Expanded(
                   child: FilledButton.tonal(
                     onPressed: () {
-                      final pastProg = _programs.where((p) => p.end.isBefore(now)).toList();
+                      final pastProg =
+                          _programs.where((p) => p.end.isBefore(now)).toList();
                       if (pastProg.isNotEmpty) {
                         final last = pastProg.last;
-                        widget.onDownloadArchive(widget.channel, last.start, last.end, last.title);
+                        widget.onDownloadArchive(
+                          widget.channel,
+                          last.start,
+                          last.end,
+                          last.title,
+                        );
                         ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('Запись «${last.title}» запущена')),
+                          SnackBar(
+                            content: Text('Запись «${last.title}» запущена'),
+                          ),
                         );
                       } else {
                         _showCustomIntervalDialog();
@@ -725,7 +1043,10 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
               ),
               Text(
                 _formatDateSelector(currentDay),
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500),
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
               IconButton(
                 icon: const Icon(Icons.chevron_right),
@@ -744,50 +1065,87 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                 ? const Center(child: CircularProgressIndicator())
                 : ListView.separated(
                     itemCount: _programs.length,
-                    separatorBuilder: (c, i) => const Divider(height: 1),
+                    separatorBuilder: (context, index) =>
+                        const Divider(height: 1),
                     itemBuilder: (ctx, i) {
                       final prog = _programs[i];
                       final isPast = prog.start.isBefore(now);
-                      final isCurrent = now.isAfter(prog.start) && now.isBefore(prog.end);
+                      final isCurrent =
+                          now.isAfter(prog.start) && now.isBefore(prog.end);
                       final timeStr =
                           '${prog.start.hour.toString().padLeft(2, '0')}:${prog.start.minute.toString().padLeft(2, '0')}';
                       final mins = prog.end.difference(prog.start).inMinutes;
 
                       return Container(
-                        color: isCurrent ? Theme.of(context).colorScheme.primaryContainer.withOpacity(0.25) : null,
+                        color: isCurrent
+                            ? Theme.of(context)
+                                .colorScheme
+                                .primaryContainer
+                                .withOpacity(0.25)
+                            : null,
                         child: ListTile(
                           leading: Text(
                             timeStr,
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
-                              color: isCurrent ? Theme.of(context).colorScheme.primary : Colors.grey,
+                              color: isCurrent
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Colors.grey,
                             ),
                           ),
-                          title: Text(prog.title, style: const TextStyle(fontWeight: FontWeight.w500)),
+                          title: Text(
+                            prog.title,
+                            style: const TextStyle(fontWeight: FontWeight.w500),
+                          ),
                           subtitle: Text(
-                            isCurrent ? '$mins мин • В эфире' : (isPast ? '$mins мин' : '$mins мин • Позже'),
+                            isCurrent
+                                ? '$mins мин • В эфире'
+                                : (isPast
+                                    ? '$mins мин'
+                                    : '$mins мин • Позже'),
                             style: TextStyle(
                               fontSize: 12,
-                              color: isCurrent ? Theme.of(context).colorScheme.primary : Colors.grey,
+                              color: isCurrent
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Colors.grey,
                             ),
                           ),
                           trailing: isPast
                               ? IconButton(
                                   icon: const Icon(Icons.download_outlined),
                                   onPressed: () {
-                                    widget.onDownloadArchive(widget.channel, prog.start, prog.end, prog.title);
+                                    widget.onDownloadArchive(
+                                      widget.channel,
+                                      prog.start,
+                                      prog.end,
+                                      prog.title,
+                                    );
                                     ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(content: Text('Загрузка «${prog.title}» запущена')),
+                                      SnackBar(
+                                        content: Text(
+                                          'Загрузка «${prog.title}» запущена',
+                                        ),
+                                      ),
                                     );
                                   },
                                 )
-                              : const Icon(Icons.chevron_right, color: Colors.grey),
+                              : const Icon(
+                                  Icons.chevron_right,
+                                  color: Colors.grey,
+                                ),
                           onTap: () {
                             if (isPast) {
-                              widget.onPlayArchive(widget.channel, prog.start, prog.end, prog.title);
+                              widget.onPlayArchive(
+                                widget.channel,
+                                prog.start,
+                                prog.end,
+                                prog.title,
+                              );
                             } else {
                               ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('Передача ещё не началась')),
+                                const SnackBar(
+                                  content: Text('Передача ещё не началась'),
+                                ),
                               );
                             }
                           },
