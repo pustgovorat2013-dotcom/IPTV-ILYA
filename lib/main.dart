@@ -475,13 +475,13 @@ class _HomePagerScreenState extends State<HomePagerScreen> {
               onPressed: () async {
                 final result = await FilePicker.pickFiles();
                 if (result != null &&
-                    result.files.isNotEmpty &&
-                    result.files.single.path != null) {
-                  final path = result.files.single.path!;
+                    result.isNotEmpty &&
+                    result.single.path != null) {
+                  final path = result.single.path!;
                   final item = PlaylistSource(
                     id: DateTime.now().millisecondsSinceEpoch.toString(),
                     title: nameCtrl.text.isEmpty
-                        ? result.files.single.name
+                        ? result.single.name
                         : nameCtrl.text,
                     sourcePath: path,
                     isUrl: false,
