@@ -9,12 +9,14 @@ class PlayerScreen extends StatefulWidget {
   final Channel channel;
   final List<Channel> allChannels;
   final Function(Channel, DateTime, DateTime, String) onStartArchiveDownload;
+  final VoidCallback? onFavoriteToggled;
 
   const PlayerScreen({
     super.key,
     required this.channel,
     required this.allChannels,
     required this.onStartArchiveDownload,
+    this.onFavoriteToggled,
   });
 
   @override
@@ -22,22 +24,38 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
-  late final Player _player;
-  late final VideoController _controller;
+  late Player _player;
+  late VideoController _controller;
   late Channel _currentChannel;
   bool _isLocked = false;
-  bool _hwPlus = false;
+  bool _hwPlus = true;
   BoxFit _videoFit = BoxFit.contain;
   Timer? _sleepTimer;
   int? _sleepMinutesLeft;
-  bool _isRecording = false;
   String? _errorText;
   bool _isBuffering = true;
+
+  Duration _position = Duration.zero;
+  Duration _duration = Duration.zero;
+  StreamSubscription? _errSub;
+  StreamSubscription? _bufSub;
+  StreamSubscription? _posSub;
+  StreamSubscription? _durSub;
 
   @override
   void initState() {
     super.initState();
     _currentChannel = widget.channel;
+    _initPlayer(useHw: true);
+    _playChannel(_currentChannel);
+  }
+
+  void _initPlayer({required bool useHw}) {
+    _errSub?.cancel();
+    _bufSub?.cancel();
+    _posSub?.cancel();
+    _durSub?.cancel();
+
     _player = Player(
       configuration: const PlayerConfiguration(
         bufferSize: 32 * 1024 * 1024,
@@ -45,24 +63,23 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
     _controller = VideoController(
       _player,
-      configuration: const VideoControllerConfiguration(
-        enableHardwareAcceleration: false,
+      configuration: VideoControllerConfiguration(
+        enableHardwareAcceleration: useHw,
       ),
     );
 
-    _player.stream.error.listen((err) {
-      if (mounted) {
-        setState(() => _errorText = err);
-      }
+    _errSub = _player.stream.error.listen((err) {
+      if (mounted && err.isNotEmpty) setState(() => _errorText = err);
     });
-
-    _player.stream.buffering.listen((buf) {
-      if (mounted) {
-        setState(() => _isBuffering = buf);
-      }
+    _bufSub = _player.stream.buffering.listen((buf) {
+      if (mounted) setState(() => _isBuffering = buf);
     });
-
-    _playChannel(_currentChannel);
+    _posSub = _player.stream.position.listen((pos) {
+      if (mounted) setState(() => _position = pos);
+    });
+    _durSub = _player.stream.duration.listen((dur) {
+      if (mounted) setState(() => _duration = dur);
+    });
   }
 
   void _playChannel(Channel ch) {
@@ -70,19 +87,36 @@ class _PlayerScreenState extends State<PlayerScreen> {
       _currentChannel = ch;
       _errorText = null;
       _isBuffering = true;
+      _position = Duration.zero;
+      _duration = Duration.zero;
     });
-    _player.open(
-      Media(
-        ch.url,
-        httpHeaders: const {
-          'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
-        },
-      ),
-      play: true,
-    );
+
+    final isLocalFile = ch.url.startsWith('/');
+    if (isLocalFile) {
+      _player.open(Media(ch.url), play: true);
+    } else {
+      _player.open(
+        Media(
+          ch.url,
+          httpHeaders: const {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+          },
+        ),
+        play: true,
+      );
+    }
+  }
+
+  void _seekRelative(int seconds) {
+    final target = _position + Duration(seconds: seconds);
+    final clamped = target < Duration.zero
+        ? Duration.zero
+        : (_duration > Duration.zero && target > _duration ? _duration : target);
+    _player.seek(clamped);
   }
 
   void _switchChannel(int delta) {
+    if (widget.allChannels.isEmpty) return;
     final idx = widget.allChannels.indexWhere((c) => c.url == _currentChannel.url);
     if (idx == -1) return;
     final nextIdx = (idx + delta + widget.allChannels.length) % widget.allChannels.length;
@@ -101,6 +135,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
+  String _formatDuration(Duration d) {
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return h > 0 ? '$h:$m:$s' : '$m:$s';
+  }
+
   void _showArchiveIntervalDialog() {
     DateTime selectedDate = DateTime.now();
     TimeOfDay startTime = TimeOfDay.fromDateTime(DateTime.now().subtract(const Duration(hours: 1)));
@@ -111,13 +152,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('Скачать архив'),
+          title: const Text('Скачать архив в Галерею (.mp4)'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
                 controller: titleController,
-                decoration: const InputDecoration(labelText: 'Название передачи'),
+                decoration: const InputDecoration(labelText: 'Название файла'),
               ),
               const SizedBox(height: 12),
               ListTile(
@@ -200,6 +241,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   void _showChannelsQuickSheet() {
+    if (widget.allChannels.isEmpty) return;
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF1E1E1E),
@@ -225,6 +267,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
   @override
   void dispose() {
     _sleepTimer?.cancel();
+    _errSub?.cancel();
+    _bufSub?.cancel();
+    _posSub?.cancel();
+    _durSub?.cancel();
     _player.dispose();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     super.dispose();
@@ -232,8 +278,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final now = TimeOfDay.now();
-    final nextHour = TimeOfDay(hour: (now.hour + 1) % 24, minute: 0);
+    final hasDuration = _duration.inSeconds > 0;
+    final maxSecs = hasDuration ? _duration.inSeconds.toDouble() : 1.0;
+    final curSecs = hasDuration ? _position.inSeconds.toDouble().clamp(0.0, maxSecs) : 0.0;
 
     return Scaffold(
       backgroundColor: Colors.black,
@@ -260,7 +307,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                     const Icon(Icons.error_outline, color: Colors.redAccent, size: 48),
                     const SizedBox(height: 12),
                     Text(
-                      'Ошибка потока:\n$_errorText\n\nСсылка: ${_currentChannel.url}',
+                      'Ошибка потока:\n$_errorText',
                       textAlign: TextAlign.center,
                       style: const TextStyle(color: Colors.white70, fontSize: 12),
                     ),
@@ -310,11 +357,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () {
-                          setState(() => _hwPlus = !_hwPlus);
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(_hwPlus ? 'Декодер: HW+' : 'Декодер: SW (Программный)')),
-                          );
+                        onPressed: () async {
+                          final nextHw = !_hwPlus;
+                          await _player.dispose();
+                          setState(() => _hwPlus = nextHw);
+                          _initPlayer(useHw: nextHw);
+                          _playChannel(_currentChannel);
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text(nextHw ? 'Декодер: HW+' : 'Декодер: SW')),
+                            );
+                          }
                         },
                         child: Text(
                           _hwPlus ? 'HW+' : 'SW',
@@ -322,19 +375,14 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         ),
                       ),
                       IconButton(
-                        icon: const Icon(Icons.closed_caption_outlined, color: Colors.white),
-                        onPressed: () {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Аудиодорожки и субтитры: Авто')),
-                          );
-                        },
-                      ),
-                      IconButton(
                         icon: Icon(
                           _currentChannel.isFavorite ? Icons.star : Icons.star_border,
                           color: _currentChannel.isFavorite ? Colors.amber : Colors.white,
                         ),
-                        onPressed: () => setState(() => _currentChannel.isFavorite = !_currentChannel.isFavorite),
+                        onPressed: () {
+                          setState(() => _currentChannel.isFavorite = !_currentChannel.isFavorite);
+                          widget.onFavoriteToggled?.call();
+                        },
                       ),
                       PopupMenuButton<String>(
                         icon: const Icon(Icons.more_vert, color: Colors.white),
@@ -343,10 +391,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           if (value == 'lock') setState(() => _isLocked = true);
                           if (value == 'sleep') _showSleepDialog();
                           if (value == 'archive') _showArchiveIntervalDialog();
-                          if (value == 'record') {
-                            setState(() => _isRecording = !_isRecording);
-                            _showArchiveIntervalDialog();
-                          }
                         },
                         itemBuilder: (ctx) => [
                           const PopupMenuItem(
@@ -363,13 +407,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           const PopupMenuItem(
                             value: 'archive',
                             child: Text('Скачать архив по времени', style: TextStyle(color: Colors.white)),
-                          ),
-                          PopupMenuItem(
-                            value: 'record',
-                            child: Text(
-                              _isRecording ? 'Остановить запись' : 'Начать запись',
-                              style: const TextStyle(color: Colors.white),
-                            ),
                           ),
                         ],
                       ),
@@ -392,25 +429,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       Row(
                         children: [
                           Text(
-                            '${now.hour.toString().padLeft(2, '0')}:00',
+                            _formatDuration(_position),
                             style: const TextStyle(color: Colors.white70, fontSize: 12),
                           ),
                           Expanded(
                             child: SliderTheme(
                               data: SliderTheme.of(context).copyWith(
-                                trackHeight: 2,
-                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                                trackHeight: 3,
+                                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
                               ),
                               child: Slider(
-                                value: now.minute / 60.0,
+                                value: curSecs,
+                                min: 0.0,
+                                max: maxSecs,
                                 activeColor: Colors.lightBlueAccent,
                                 inactiveColor: Colors.white24,
-                                onChanged: (_) {},
+                                onChanged: hasDuration
+                                    ? (val) => _player.seek(Duration(seconds: val.toInt()))
+                                    : null,
                               ),
                             ),
                           ),
                           Text(
-                            '${nextHour.hour.toString().padLeft(2, '0')}:00',
+                            hasDuration ? _formatDuration(_duration) : 'LIVE',
                             style: const TextStyle(color: Colors.white70, fontSize: 12),
                           ),
                         ],
@@ -423,7 +464,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             onPressed: _showChannelsQuickSheet,
                           ),
                           IconButton(
-                            icon: const Icon(Icons.skip_previous, color: Colors.white, size: 30),
+                            icon: const Icon(Icons.replay_30, color: Colors.white, size: 28),
+                            tooltip: '-30 сек',
+                            onPressed: () => _seekRelative(-30),
+),
+IconButton(
+icon: const Icon(Icons.skip_previous, color: Colors.white, size: 28),
 onPressed: () => _switchChannel(-1),
 ),
 IconButton(
@@ -431,8 +477,13 @@ icon: const Icon(Icons.pause, color: Colors.white, size: 34),
 onPressed: () => _player.playOrPause(),
 ),
 IconButton(
-icon: const Icon(Icons.skip_next, color: Colors.white, size: 30),
+icon: const Icon(Icons.skip_next, color: Colors.white, size: 28),
 onPressed: () => _switchChannel(1),
+),
+IconButton(
+icon: const Icon(Icons.forward_30, color: Colors.white, size: 28),
+tooltip: '+30 сек',
+onPressed: () => _seekRelative(30),
 ),
 IconButton(
 icon: const Icon(Icons.crop_free, color: Colors.white, size: 26),
