@@ -497,7 +497,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
     final effPos = _effectivePosition;
     final effDur = _effectiveDuration;
     final canSeek = _isTimeIntervalMode || effDur.inSeconds > 0;
-    final maxSecs = canSeek ? effDur.inSeconds.toDouble().clamp(1.0, 86400.0) : 1.0;
+    final maxSecs =
+        canSeek ? effDur.inSeconds.toDouble().clamp(1.0, 86400.0) : 1.0;
     final curSecs = canSeek
         ? effPos.inSeconds.toDouble().clamp(0.0, maxSecs)
         : 0.0;
@@ -822,4 +823,3 @@ class _PlayerScreenState extends State<PlayerScreen> {
     );
   }
 }
-```[cite: 24]
