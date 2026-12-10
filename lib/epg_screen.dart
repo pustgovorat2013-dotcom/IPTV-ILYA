@@ -83,9 +83,9 @@ class XmltvCache {
   static Future<String?> getXml(String customUrl) async {
     final sources = <String>[
       if (customUrl.trim().isNotEmpty) customUrl.trim(),
-      'https://iptvx.one',
-      'https://it999.ru',
-      'https://teleguide.info',
+      '[https://iptvx.one](https://iptvx.one)',
+      '[https://it999.ru](https://it999.ru)',
+      '[https://teleguide.info](https://teleguide.info)',
     ];
 
     for (final url in sources) {
@@ -383,7 +383,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       try {
         final dateStr =
             '${day.year}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
-        final url = 'https://programma-peredach.com$_channelSlug$dateStr/';
+        final url = '[https://programma-peredach.com](https://programma-peredach.com)$_channelSlug$dateStr/';
         final res = await http.get(
           Uri.parse(url),
           headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
