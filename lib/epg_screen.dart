@@ -383,7 +383,7 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
       try {
         final dateStr =
             '${day.year}-${day.month.toString().padLeft(2, '0')}-${day.day.toString().padLeft(2, '0')}';
-        final url = '[https://programma-peredach.com](https://programma-peredach.com)$_channelSlug$dateStr/';
+        final url = "https://programma-peredach.com (https://programma-peredach.com)$_channelSlug$dateStr/';
         final res = await http.get(
           Uri.parse(url),
           headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 13)'},
