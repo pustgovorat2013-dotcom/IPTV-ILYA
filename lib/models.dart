@@ -10,6 +10,8 @@ class Channel {
   final String catchupSource;
   final String userAgent;
   final String tvgId;
+  final String epgRegion;
+  final String epgUrl;
   bool isFavorite;
 
   Channel({
@@ -22,6 +24,8 @@ class Channel {
     this.catchupSource = '',
     this.userAgent = '',
     this.tvgId = '',
+    this.epgRegion = '',
+    this.epgUrl = '',
     this.isFavorite = false,
   });
 
@@ -35,6 +39,8 @@ class Channel {
         'catchupSource': catchupSource,
         'userAgent': userAgent,
         'tvgId': tvgId,
+        'epgRegion': epgRegion,
+        'epgUrl': epgUrl,
         'isFavorite': isFavorite,
       };
 
@@ -48,6 +54,8 @@ class Channel {
         catchupSource: json['catchupSource'] ?? '',
         userAgent: json['userAgent'] ?? '',
         tvgId: json['tvgId'] ?? '',
+        epgRegion: json['epgRegion'] ?? '',
+        epgUrl: json['epgUrl'] ?? '',
         isFavorite: json['isFavorite'] ?? false,
       );
 }
@@ -101,44 +109,68 @@ class M3uParser {
     String catchupSource = '';
     String userAgent = '';
     String tvgId = '';
+    String epgRegion = '';
+    String epgUrl = '';
 
     for (var rawLine in lines) {
       final line = rawLine.trim();
       if (line.isEmpty) continue;
 
       if (line.startsWith('#EXTM3U')) {
-        final epgMatch = RegExp(r'(?:url-tvg|x-tvg-url)="([^"]*)"').firstMatch(line);
+        final epgMatch =
+            RegExp(r'(?:url-tvg|x-tvg-url)="([^"]*)"').firstMatch(line);
         if (epgMatch != null && (epgMatch.group(1)?.isNotEmpty ?? false)) {
           xmltvUrl = epgMatch.group(1);
         }
       } else if (line.startsWith('#EXTINF:')) {
-        currentLogo = RegExp(r'tvg-logo="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+        currentLogo =
+            RegExp(r'tvg-logo="([^"]*)"').firstMatch(line)?.group(1) ?? '';
         tvgId = RegExp(r'tvg-id="([^"]*)"').firstMatch(line)?.group(1) ?? '';
-        final grp = RegExp(r'group-title="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+        final grp =
+            RegExp(r'group-title="([^"]*)"').firstMatch(line)?.group(1) ?? '';
         currentGroup = grp.isNotEmpty ? grp : 'Общие';
-        catchupType = RegExp(r'catchup="([^"]*)"').firstMatch(line)?.group(1) ?? '';
-        catchupDays = RegExp(r'(?:catchup-days|tvg-rec)="([^"]*)"').firstMatch(line)?.group(1) ?? '3';
-        catchupSource = RegExp(r'catchup-source="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+        catchupType =
+            RegExp(r'catchup="([^"]*)"').firstMatch(line)?.group(1) ?? '';
+        catchupDays = RegExp(r'(?:catchup-days|tvg-rec)="([^"]*)"')
+                .firstMatch(line)
+                ?.group(1) ??
+            '3';
+        catchupSource =
+            RegExp(r'catchup-source="([^"]*)"').firstMatch(line)?.group(1) ??
+                '';
+        epgRegion = RegExp(r'(?:tvg-region|epg-region)="([^"]*)"')
+                .firstMatch(line)
+                ?.group(1) ??
+            '';
+        epgUrl = RegExp(r'(?:tvg-url-epg|epg-url)="([^"]*)"')
+                .firstMatch(line)
+                ?.group(1) ??
+            '';
 
         final commaIndex = line.lastIndexOf(',');
         currentName = (commaIndex != -1 && commaIndex < line.length - 1)
             ? line.substring(commaIndex + 1).trim()
             : 'Без названия';
       } else if (line.startsWith('#EXTVLCOPT:http-user-agent=')) {
-        userAgent = line.substring('#EXTVLCOPT:http-user-agent='.length).trim();
+        userAgent =
+            line.substring('#EXTVLCOPT:http-user-agent='.length).trim();
       } else if (!line.startsWith('#')) {
         if (currentName.isNotEmpty) {
-          channels.add(Channel(
-            name: currentName,
-            url: line,
-            logo: currentLogo,
-            group: currentGroup,
-            catchupType: catchupType,
-            catchupDays: catchupDays,
-            catchupSource: catchupSource,
-            userAgent: userAgent,
-            tvgId: tvgId,
-          ));
+          channels.add(
+            Channel(
+              name: currentName,
+              url: line,
+              logo: currentLogo,
+              group: currentGroup,
+              catchupType: catchupType,
+              catchupDays: catchupDays,
+              catchupSource: catchupSource,
+              userAgent: userAgent,
+              tvgId: tvgId,
+              epgRegion: epgRegion,
+              epgUrl: epgUrl,
+            ),
+          );
           currentName = '';
           currentLogo = '';
           currentGroup = 'Общие';
@@ -147,6 +179,8 @@ class M3uParser {
           catchupSource = '';
           userAgent = '';
           tvgId = '';
+          epgRegion = '';
+          epgUrl = '';
         }
       }
     }
