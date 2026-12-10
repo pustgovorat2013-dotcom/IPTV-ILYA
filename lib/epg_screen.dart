@@ -78,6 +78,7 @@ const List<RegionalEpgPreset> kRegionalEpgPresets = [
 
 class XmltvCache {
   static final Map<String, String> _cacheByUrl = {};
+  static String? lastLoadedXml;
 
   static Future<String?> getXml(String customUrl) async {
     final sources = <String>[
@@ -88,7 +89,10 @@ class XmltvCache {
     ];
 
     for (final url in sources) {
-      if (_cacheByUrl.containsKey(url)) return _cacheByUrl[url];
+      if (_cacheByUrl.containsKey(url)) {
+        lastLoadedXml = _cacheByUrl[url];
+        return lastLoadedXml;
+      }
       try {
         final res = await http
             .get(
@@ -106,6 +110,7 @@ class XmltvCache {
           final decoded = utf8.decode(bytes, allowMalformed: true);
           if (decoded.contains('<programme')) {
             _cacheByUrl[url] = decoded;
+            lastLoadedXml = decoded;
             return decoded;
           }
         }
@@ -178,6 +183,12 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
         : '?offset=-\${offset}&utcstart=\${timestamp}';
     _archiveDays = int.tryParse(widget.channel.catchupDays) ?? 3;
     _tzOffsetMinutes = _extractTimezoneOffset(widget.channel.name) * 60;
+    if (widget.channel.epgUrl.isNotEmpty) {
+      _regionId = 'custom_xml';
+      _regionXmlUrl = widget.channel.epgUrl;
+    } else if (widget.channel.epgRegion.isNotEmpty) {
+      _regionId = widget.channel.epgRegion;
+    }
     _loadChannelPrefs().then((_) => _initAndLoad());
   }
 
@@ -185,8 +196,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
     final prefs = await SharedPreferences.getInstance();
     final key = widget.channel.name;
     setState(() {
-      _regionId = prefs.getString('epg_region_$key') ?? 'auto';
-      _regionXmlUrl = prefs.getString('epg_region_url_$key') ?? '';
+      _regionId = prefs.getString('epg_region_$key') ?? _regionId;
+      _regionXmlUrl = prefs.getString('epg_region_url_$key') ?? _regionXmlUrl;
       _tzOffsetMinutes = prefs.getInt('epg_shift_$key') ?? _tzOffsetMinutes;
       _archiveMode = prefs.getString('arch_mode_$key') ?? 'Из плейлиста';
       _customArchiveTemplate =
@@ -811,8 +822,8 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
 
   void _showCustomIntervalDialog() {
     final day = _days[_selectedDayIdx];
-    TimeOfDay startTime = const TimeOfDay(hour: 18, minute: 0);
-    TimeOfDay endTime = const TimeOfDay(hour: 19, minute: 0);
+    TimeOfDay startTime = const TimeOfDay(hour: 22, minute: 0);
+    TimeOfDay endTime = const TimeOfDay(hour: 23, minute: 0);
     final titleCtrl = TextEditingController(text: widget.channel.name);
 
     showDialog(
@@ -880,7 +891,9 @@ class _ChannelScheduleScreenState extends State<ChannelScheduleScreen> {
                   endTime.hour,
                   endTime.minute,
                 );
-                if (en.isBefore(st)) en = en.add(const Duration(days: 1));
+                if (en.isBefore(st) || en.isAtSameMomentAs(st)) {
+                  en = en.add(const Duration(days: 1));
+                }
                 Navigator.pop(ctx);
                 widget.onDownloadArchive(
                   widget.channel,
